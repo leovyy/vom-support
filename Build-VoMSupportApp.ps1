@@ -3,6 +3,7 @@ param(
     [string]$PythonExe = "$env:LOCALAPPDATA/Programs/Python/Python312/python.exe",
     [string]$PythonPackages,
     [string]$OutputDirectory,
+    [string]$CrtDirectory,
     [string]$Version = '1.0.0'
 )
 
@@ -51,6 +52,11 @@ $null = New-Item -ItemType Directory -Force -Path (Join-Path $ui 'visuals')
 # 自包含应用直接使用随包 Python/Tk，MCP 桥复用同一解释器。
 & $PythonExe -B (Join-Path $PSScriptRoot 'package_python.py') (Join-Path $ui 'python') $PythonPackages $requirements
 Check-Exit 'Windows 前端和 MCP 桥打包'
+# 应用内更新会替换新的程序目录，所以更新包也要带齐 Python 原生扩展需要的 x64 CRT。
+$crt = & (Join-Path $PSScriptRoot 'Find-VoMSupportVcRuntime.ps1') -Directory $CrtDirectory
+foreach ($name in 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
+    Copy-Item -LiteralPath (Join-Path $crt $name) -Destination (Join-Path $ui 'python') -Force
+}
 $uiSource = @('desktop_alpha.py','floating_capture.py','floating_motion.py','floating_support.py',
     'model_settings.py','ocr_probe.py','portable_capture.py','support_archive.py','support_dock.py',
     'support_harness.py','support_panel.py','support_visual.py','support_workbook.py')

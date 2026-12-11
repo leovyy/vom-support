@@ -4,13 +4,15 @@
 
 ## 下载与更新
 
-从 [GitHub Releases](https://github.com/leovyy/vom-support/releases/latest) 下载 `VoMSupport-Windows-x64.zip`，解压到独立的可写目录，双击 `魔之谷客服.exe`。包内包含所需的 .NET、Python、OCR 与 Node 运行组件。
+首次安装从 [GitHub Releases](https://github.com/leovyy/vom-support/releases/latest) 下载 `VoMSupport-Setup-Windows-x64.exe` 并双击运行。安装面向当前 Windows 用户，完成后可从开始菜单打开。安装程序包含桌面、OCR 和 Excel 所需的运行组件。
+
+便携使用可下载 `VoMSupport-Windows-x64.zip`，完整解压到可写目录后运行 `魔之谷客服.exe`。
 
 应用启动后自动对照 GitHub 正式版版本号，并在后台验证 SHA-256、下载更新。下载完成后，下次正常退出会在原目录替换程序，也可以通过悬浮球右键菜单选择「应用更新 → 更新并重启」。用户数据默认保存在 `%LOCALAPPDATA%\VoMSupport`，由游戏源码工作区启动时沿用该工作区的本地数据目录。程序目录应仅放发行包文件。
 
 ## 模型和项目资料
 
-- 右键菜单「模型设置」支持兼容 API、已登录的 Codex、MCP 回填和仅提示。Codex 模式使用机器上可运行的 Codex CLI。API 密钥使用 Windows DPAPI 保存。
+- 右键菜单「设置」支持兼容 API、已登录的 Codex、MCP 回填和仅提示。Codex 模式使用机器上可运行的 Codex CLI。API 密钥使用 Windows DPAPI 保存。
 - 应用使用本地截图和离线 OCR，支持已打开的独立微信群窗口。等待同一群重新打开时会恢复已保存的绑定。
 - 在悬浮球右键菜单点「设置 → 项目根目录 → 选择文件夹」，选中包含 `PoooMu_C` 和 `PoooMu_Server` 的游戏源码根目录。路径保存在 `%LOCALAPPDATA%\VoMSupport\project-settings.json`，选择成功后下一条问题立即使用该目录。应用可解压到任意可写目录；新的台账、截图和运行目录由助手在同一个 Windows 本机数据目录自动创建。
 - 需要按玩家版本实测时，使用选定项目现有的玩家包配置和 `tools/Start-AgentBridge.ps1` 接口。独立运行应用所需的文件由发布包提供。
@@ -19,6 +21,8 @@
 ## 源码构建
 
 准备 Windows x64、PowerShell 7、Python 3.12、.NET 10 SDK、Node.js 与 ripgrep。在仓库根目录执行 `pwsh -File ./Build-VoMSupportApp.ps1`，输出到 `.build`。构建所需 Python 包见 `requirements-release.txt`，Node 依赖由 `AgentHost/package-lock.json` 固定。
+
+有完整的正式 ZIP 后，使用 NSIS 3 编译器运行 `Build-VoMSupportInstaller.ps1`，并传入 `-PayloadZip` 和 `-NsisCompiler`。两个构建入口均从 Visual Studio 的可再发行目录获取 x64 VC++ 运行库，也可通过 `-CrtDirectory` 指定该目录。
 
 运行结构由 C# 本地服务和启动器、Python 桌面、Pi API Agent 与 MCP 桥组成。发布版本的后端工作在本机回环地址。构建、运行与更新使用不同的路径，更新只处理 Windows 发行包中的程序文件。
 
