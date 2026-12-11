@@ -20,6 +20,7 @@ from uuid import uuid4
 from PIL import Image, ImageTk
 
 from floating_capture import MAIN_TITLES, Timeline, WindowProbe, title_key
+from desktop_activation import watch_activation
 from desktop_alpha import FloatingAlpha
 from floating_motion import animate, animations_enabled, ease_out, keyed_sprite
 from model_settings import apply_settings, read_settings, runtime_path
@@ -1029,6 +1030,7 @@ def main():
                         lambda context, history, question: ask_draft(endpoint, token, context, history, question),
                         lambda path: post(endpoint, token, "/desktop/project", {"root": path}, timeout=6))
     root.protocol("WM_DELETE_WINDOW", ball.close)
+    watch_activation(root, ball)
     resume = os.environ.pop("VOM_FLOAT_RESUME_GROUP", "")
     if resume:
         ball.resume_bound_group(resume)

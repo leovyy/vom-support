@@ -137,21 +137,8 @@ Function ConfirmInstallDirectory
     ${EndIf}
 FunctionEnd
 
-Function IsRunning
-    System::Call 'kernel32::OpenMutexW(i 0x00100000, i 0, w "Local\VoM.Support.Agent") p.r0'
-    ${If} $0 != 0
-        System::Call 'kernel32::CloseHandle(p r0)'
-    ${EndIf}
-    Push $0
-FunctionEnd
-
 Function OpenAssistant
-    Call IsRunning
-    Pop $0
-    ${If} $0 != 0
-        MessageBox MB_ICONINFORMATION "客服助手已经在运行，可以继续使用现有的悬浮球。"
-        Return
-    ${EndIf}
+    ; 启动器负责唤回已有窗口，也能接管没有唤回功能的旧版本。
     SetOutPath "$INSTDIR"
     ClearErrors
     Exec '"$INSTDIR\${APP_EXE}"'
@@ -167,15 +154,6 @@ Section "${APP_NAME}" SEC_APP
         MessageBox MB_ICONSTOP "$PathProblem" /SD IDOK
         SetErrorLevel 1
         Abort
-    ${EndIf}
-    ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
-        Call IsRunning
-        Pop $0
-        ${If} $0 != 0
-            MessageBox MB_ICONINFORMATION "客服助手还在运行。请退出悬浮球后再安装。" /SD IDOK
-            SetErrorLevel 1
-            Abort
-        ${EndIf}
     ${EndIf}
     ; 先在临时目录展开并检查依赖，失败时保留原有版本。
     System::Call 'kernel32::GetCurrentProcessId() i.r0'
@@ -240,6 +218,21 @@ expanded:
     ${If} $PathProblem != ""
         DetailPrint "$PathProblem"
         Goto stage_error
+    ${EndIf}
+    ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+        ; 新版展开成功后，再让所选目录的客服助手保存绑定并退出以完成替换。
+        DetailPrint "正在保存现有客服助手状态…"
+        nsExec::ExecToStack /TIMEOUT=40000 '"$Staging\${APP_EXE}" --prepare-install "$INSTDIR"'
+        Pop $0
+        Pop $1
+        ${If} $0 != 0
+            DetailPrint "$1"
+            SetOutPath "$TEMP"
+            RMDir /r "$Staging"
+            MessageBox MB_ICONEXCLAMATION "现有客服助手尚未退出，安装未替换任何程序。请等待助手当前任务完成后再试。" /SD IDOK
+            SetErrorLevel 1
+            Abort
+        ${EndIf}
     ${EndIf}
     SetOutPath "$TEMP"
     IfFileExists "$INSTDIR\*.*" 0 place_new

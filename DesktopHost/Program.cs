@@ -1,35 +1,57 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text.Json;
 
+[SupportedOSPlatform("windows")]
 internal static partial class Program
 {
     [LibraryImport("user32.dll", EntryPoint = "MessageBoxW", StringMarshalling = StringMarshalling.Utf16)]
     private static partial int ShowMessage(IntPtr hwnd, string message, string caption, uint flags);
 
     [STAThread]
-    private static async Task Main(string[] args)
+    private static int Main(string[] args)
     {
         if (args.Length == 5 && args[0] == "--apply-update")
         {
-            await PortableUpdate.Apply(args);
-            return;
+            PortableUpdate.Apply(args).GetAwaiter().GetResult();
+            return 0;
         }
-        using var instance = new Mutex(true, @"Local\VoM.Support.Agent", out var first);
-        if (!first)
-            return;
-        try { await Run(); }
+        if (args.Length == 2 && args[0] == "--prepare-install")
+            return DesktopInstance.PrepareInstall(args[1]);
+        using var instance = new Mutex(false, DesktopInstance.MutexName);
+        var acquired = false;
+        try
+        {
+            acquired = DesktopInstance.Acquire(instance, 0);
+            string? previousApp = null;
+            if (!acquired)
+            {
+                var result = DesktopInstance.Reopen(instance, out previousApp);
+                if (result == DesktopInstance.OpenResult.Revealed)
+                    return 0;
+                if (result == DesktopInstance.OpenResult.Unavailable)
+                    throw new InvalidOperationException("客服助手进程未能显示悬浮球。若稍后仍不可见，请退出任务管理器中的“魔之谷客服”后重新打开。");
+                acquired = true;
+            }
+            using var show = new EventWaitHandle(false, EventResetMode.AutoReset, DesktopInstance.ShowName);
+            using var displayed = new EventWaitHandle(false, EventResetMode.ManualReset, DesktopInstance.DisplayedName);
+            Run(previousApp).GetAwaiter().GetResult();
+            return 0;
+        }
         catch (Exception error)
         {
             ShowMessage(IntPtr.Zero, error.Message, "魔之谷客服", 0x10);
+            return 1;
         }
+        finally { if (acquired) instance.ReleaseMutex(); }
     }
 
-    private static async Task Run()
+    private static async Task Run(string? previousApp)
     {
         var appRoot = AppContext.BaseDirectory;
-        var project = FindWorkspace();
+        var project = FindWorkspace(appRoot) ?? (previousApp is null ? null : FindWorkspace(previousApp));
         var profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VoMSupport");
         var projectSettings = Path.Combine(profile, "project-settings.json");
         var existingRuntime = project is null ? null : Path.Combine(project, ".build", "vom-support", "floating");
@@ -106,6 +128,9 @@ internal static partial class Program
                 Hidden(python, appRoot, "-E", "-s", "-B", desktopEntry, "--port", port.ToString());
             ui.Environment["VOM_DESKTOP_KEY"] = key;
             ui.Environment["VOM_FLOAT_RUNTIME"] = runtime;
+            // 打开快捷方式时由原窗口处理唤回，避免启动第二个后台或重建现有草稿。
+            ui.Environment["VOM_FLOAT_ACTIVATION"] = DesktopInstance.ShowName;
+            ui.Environment["VOM_FLOAT_ACTIVATION_ACK"] = DesktopInstance.DisplayedName;
             if (project is null && !File.Exists(projectSettings))
                 ui.Environment["VOM_FLOAT_PROJECT_SETUP"] = "1";
             if (bundled)
@@ -170,13 +195,13 @@ internal static partial class Program
                 ui.Environment[key] = value.GetString();
     }
 
-    private static string? FindWorkspace()
+    private static string? FindWorkspace(string appRoot)
     {
         // 沿用旧版的环境变量规则，找回解压目录在工作区之外时使用过的运行档案。
         var selected = Environment.GetEnvironmentVariable("VOM_PROJECT_ROOT");
         if (!string.IsNullOrWhiteSpace(selected) && Directory.Exists(Path.Combine(selected, "PoooMu_Server")))
             return Path.GetFullPath(selected);
-        for (var current = new DirectoryInfo(AppContext.BaseDirectory); current is not null; current = current.Parent)
+        for (var current = new DirectoryInfo(appRoot); current is not null; current = current.Parent)
             if (Directory.Exists(Path.Combine(current.FullName, "PoooMu_C", "Client.Main")) &&
                 Directory.Exists(Path.Combine(current.FullName, "PoooMu_Server", "src", "GameLogic")))
                 return current.FullName;
