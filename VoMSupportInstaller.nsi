@@ -18,11 +18,12 @@ CRCCheck force
 Name "${APP_NAME} ${VERSION}"
 OutFile "${OUTPUT}"
 InstallDir "${APP_HOME}"
-VIProductVersion "${VERSION}.0"
+InstallDirRegKey HKCU "${APP_KEY}" "InstallLocation"
+VIProductVersion "${VERSION}.${SETUP_REVISION}"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "FileDescription" "${APP_NAME}安装程序"
 VIAddVersionKey "CompanyName" "VoMSupport"
-VIAddVersionKey "FileVersion" "${VERSION}"
+VIAddVersionKey "FileVersion" "${VERSION}.${SETUP_REVISION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 leovyy"
 
@@ -31,6 +32,9 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 leovyy"
 !define MUI_FINISHPAGE_RUN_FUNCTION OpenAssistant
 !define MUI_FINISHPAGE_RUN_TEXT "打开魔之谷客服助手"
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_DIRECTORYPAGE_TEXT_TOP "请选择客服助手的程序安装目录。台账和截图仍保存在本机用户数据目录。"
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE ConfirmInstallDirectory
+!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -39,10 +43,48 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 leovyy"
 
 Var Staging
 Var Previous
+Var PathProblem
+
+; 安装和卸载采用相同的路径核对，避免把磁盘根目录、数据目录或目录链接当作程序目录。
+!macro CheckProgramPath invalid
+    StrCpy $0 "$INSTDIR" 2 1
+    StrCpy $1 "$INSTDIR" 2
+    ${If} $0 != ':\'
+    ${AndIf} $1 != '\\'
+        Goto ${invalid}
+    ${EndIf}
+    ; 用 Win32 规范化路径，它也接受刚选择、尚未创建的目录。
+    System::Call 'kernel32::GetFullPathNameW(w "$INSTDIR", i ${NSIS_MAX_STRLEN}, w .r1, p 0) i.r0'
+    ${If} $0 = 0
+    ${OrIf} $0 >= ${NSIS_MAX_STRLEN}
+        Goto ${invalid}
+    ${EndIf}
+    StrCpy $INSTDIR $1
+    StrCpy $0 "$INSTDIR" 1 -1
+    ${If} $0 == '\'
+        StrCpy $INSTDIR "$INSTDIR" -1
+    ${EndIf}
+    ${GetRoot} "$INSTDIR" $0
+    ${If} $0 == ""
+    ${OrIf} $0 == "$INSTDIR"
+        Goto ${invalid}
+    ${EndIf}
+    StrLen $0 "$LOCALAPPDATA\VoMSupport\"
+    StrCpy $1 "$INSTDIR\" $0
+    ${If} $1 == "$LOCALAPPDATA\VoMSupport\"
+        Goto ${invalid}
+    ${EndIf}
+    System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r0'
+    ${If} $0 <> -1
+        IntOp $1 $0 & 0x410
+        ${If} $1 <> 0x10
+            Goto ${invalid}
+        ${EndIf}
+    ${EndIf}
+!macroend
 
 Function .onInit
     SetShellVarContext current
-    StrCpy $INSTDIR "${APP_HOME}"
     ${IfNot} ${AtLeastWin10}
     ${OrIfNot} ${RunningX64}
         MessageBox MB_ICONSTOP "请在 Windows 10 或 Windows 11 的 64 位系统上运行这个安装程序。" /SD IDOK
@@ -50,24 +92,48 @@ Function .onInit
         Abort
     ${EndIf}
     SetRegView 64
-    ; 固定使用独立的程序目录。遇到用户自建的目录或链接时不覆盖原有文件。
-    System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r0'
-    ${If} $0 != -1
-        IntOp $1 $0 & 0x400
-        ReadRegStr $2 HKCU "${APP_KEY}" "InstallLocation"
-        ${If} $1 != 0
-        ${OrIf} $2 != "$INSTDIR"
-            MessageBox MB_ICONSTOP "默认程序目录已有其他文件。请保留或移走原目录后重新运行安装程序。" /SD IDOK
-            SetErrorLevel 1
-            Abort
-        ${EndIf}
-        Call IsRunning
-        Pop $0
-        ${If} $0 != 0
-            MessageBox MB_ICONINFORMATION "客服助手还在运行。请退出悬浮球后重新运行安装程序。" /SD IDOK
-            SetErrorLevel 1
-            Abort
-        ${EndIf}
+FunctionEnd
+
+Function ValidateInstallDirectory
+    StrCpy $PathProblem ""
+    !insertmacro CheckProgramPath invalid_path
+    ${If} $0 = -1
+        Return
+    ${EndIf}
+    ReadRegStr $2 HKCU "${APP_KEY}" "InstallLocation"
+    ${If} $2 == "$INSTDIR"
+    ${AndIf} ${FileExists} "$INSTDIR\${APP_EXE}"
+    ${AndIf} ${FileExists} "$INSTDIR\release.json"
+        Return
+    ${EndIf}
+    ; 新目录可以预先创建，但程序只能覆盖这套安装器此前登记的安装位置。
+    ClearErrors
+    FindFirst $0 $1 "$INSTDIR\*"
+    IfErrors unreadable
+scan_entries:
+    ${If} $1 != "."
+    ${AndIf} $1 != ".."
+        FindClose $0
+        StrCpy $PathProblem "所选目录里已有其他文件。请选择新的目录或空的程序目录。"
+        Return
+    ${EndIf}
+    FindNext $0 $1
+    IfErrors 0 scan_entries
+    FindClose $0
+    ClearErrors
+    Return
+unreadable:
+    StrCpy $PathProblem "无法读取所选目录。请选择可写的程序目录。"
+    Return
+invalid_path:
+    StrCpy $PathProblem "请选择一个独立的程序目录，例如 D:\Apps\VoMSupport。"
+FunctionEnd
+
+Function ConfirmInstallDirectory
+    Call ValidateInstallDirectory
+    ${If} $PathProblem != ""
+        MessageBox MB_ICONEXCLAMATION "$PathProblem" /SD IDOK
+        Abort
     ${EndIf}
 FunctionEnd
 
@@ -95,12 +161,29 @@ Function OpenAssistant
 FunctionEnd
 
 Section "${APP_NAME}" SEC_APP
+    ; 静默安装和图形安装都核对实际选中的路径。
+    Call ValidateInstallDirectory
+    ${If} $PathProblem != ""
+        MessageBox MB_ICONSTOP "$PathProblem" /SD IDOK
+        SetErrorLevel 1
+        Abort
+    ${EndIf}
+    ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+        Call IsRunning
+        Pop $0
+        ${If} $0 != 0
+            MessageBox MB_ICONINFORMATION "客服助手还在运行。请退出悬浮球后再安装。" /SD IDOK
+            SetErrorLevel 1
+            Abort
+        ${EndIf}
+    ${EndIf}
     ; 先在临时目录展开并检查依赖，失败时保留原有版本。
     System::Call 'kernel32::GetCurrentProcessId() i.r0'
     StrCpy $Staging "$INSTDIR.setup-$0"
     StrCpy $Previous "$INSTDIR.setup-previous-$0"
     IfFileExists "$Staging" install_error
     IfFileExists "$Previous" install_error
+    ClearErrors
     InitPluginsDir
     SetOutPath "$PLUGINSDIR"
     ; 安装器内嵌发布时校验过的完整 ZIP，安装过程无需联网或让用户手动解压。
@@ -146,13 +229,19 @@ expanded:
     Pop $1
     ${If} $0 != 0
         DetailPrint "$1"
-        SetOutPath "$LOCALAPPDATA\Programs"
+        SetOutPath "$TEMP"
         RMDir /r "$Staging"
         MessageBox MB_ICONSTOP "此电脑上的运行组件检查失败。安装未完成。请在安装窗口点击显示详细信息，保存错误内容。" /SD IDOK
         SetErrorLevel 1
         Abort
     ${EndIf}
-    SetOutPath "$LOCALAPPDATA\Programs"
+    ; 展开程序可能耗时，提交前再检查一次，避免覆盖这期间新增的用户文件。
+    Call ValidateInstallDirectory
+    ${If} $PathProblem != ""
+        DetailPrint "$PathProblem"
+        Goto stage_error
+    ${EndIf}
+    SetOutPath "$TEMP"
     IfFileExists "$INSTDIR\*.*" 0 place_new
     ClearErrors
     Rename "$INSTDIR" "$Previous"
@@ -176,17 +265,22 @@ place_new:
     WriteRegDWORD HKCU "${APP_KEY}" "NoRepair" 1
     SetOutPath "$INSTDIR"
     CreateShortcut "$SMPROGRAMS\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
+    ClearErrors
+    CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
+    ${If} ${Errors}
+        MessageBox MB_ICONEXCLAMATION "程序已安装，桌面快捷方式未能创建。可以从开始菜单打开客服助手。" /SD IDOK
+    ${EndIf}
     IfFileExists "$Previous\*.*" 0 installed
     RMDir /r "$Previous"
     Goto installed
 registration_error:
-    SetOutPath "$LOCALAPPDATA\Programs"
+    SetOutPath "$TEMP"
     Rename "$INSTDIR" "$Staging"
 restore_previous:
     IfFileExists "$Previous\*.*" 0 stage_error
     Rename "$Previous" "$INSTDIR"
 stage_error:
-    SetOutPath "$LOCALAPPDATA\Programs"
+    SetOutPath "$TEMP"
     RMDir /r "$Staging"
 install_error:
     MessageBox MB_ICONSTOP "程序文件安装失败，请检查目标目录权限和可用空间后重试。原有客服记录保留。" /SD IDOK
@@ -198,18 +292,11 @@ SectionEnd
 Function un.onInit
     SetShellVarContext current
     SetRegView 64
-    StrCpy $INSTDIR "${APP_HOME}"
-    ReadRegStr $0 HKCU "${APP_KEY}" "InstallLocation"
-    System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r1'
-    StrCpy $2 0
-    ${If} $1 != -1
-        IntOp $2 $1 & 0x400
-    ${EndIf}
-    ${If} $0 != "$INSTDIR"
-    ${OrIf} $2 != 0
-        MessageBox MB_ICONSTOP "没有找到安全的客服助手程序目录。" /SD IDOK
-        SetErrorLevel 1
-        Abort
+    ReadRegStr $INSTDIR HKCU "${APP_KEY}" "InstallLocation"
+    !insertmacro CheckProgramPath un_invalid_path
+    ${If} $0 <> -1
+        IfFileExists "$INSTDIR\${APP_EXE}" 0 un_invalid_path
+        IfFileExists "$INSTDIR\release.json" 0 un_invalid_path
     ${EndIf}
     System::Call 'kernel32::OpenMutexW(i 0x00100000, i 0, w "Local\VoM.Support.Agent") p.r0'
     ${If} $0 != 0
@@ -218,15 +305,21 @@ Function un.onInit
         SetErrorLevel 1
         Abort
     ${EndIf}
+    Return
+un_invalid_path:
+    MessageBox MB_ICONSTOP "无法验证要卸载的客服助手程序目录。" /SD IDOK
+    SetErrorLevel 1
+    Abort
 FunctionEnd
 
 Section "Uninstall"
-    ; 卸载只删除固定程序目录、快捷方式及卸载信息，保留用户设置和归档。
-    SetOutPath "$LOCALAPPDATA\Programs"
+    ; 卸载使用安装时登记的目录，保留独立存放的用户设置和归档。
+    SetOutPath "$TEMP"
     ClearErrors
     RMDir /r "$INSTDIR"
     IfErrors uninstall_error
     Delete "$SMPROGRAMS\${APP_NAME}.lnk"
+    Delete "$DESKTOP\${APP_NAME}.lnk"
     DeleteRegKey HKCU "${APP_KEY}"
     Delete /REBOOTOK "${APP_UNINSTALL}"
     RMDir /REBOOTOK "$LOCALAPPDATA\VoMSupport\installer"

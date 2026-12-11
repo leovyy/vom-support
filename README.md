@@ -4,7 +4,7 @@
 
 ## 下载与更新
 
-首次安装从 [GitHub Releases](https://github.com/leovyy/vom-support/releases/latest) 下载 `VoMSupport-Setup-Windows-x64.exe` 并双击运行。安装面向当前 Windows 用户，完成后可从开始菜单打开。安装程序包含桌面、OCR 和 Excel 所需的运行组件。
+首次安装请使用 [Windows x64 安装包 r2（推荐）](https://github.com/leovyy/vom-support/releases/download/v1.0.1/VoMSupport-Setup-Windows-x64-r2.exe)。双击运行后可以选择安装目录，安装完成会自动创建桌面和开始菜单快捷方式。安装面向当前 Windows 用户，自带桌面、OCR 和 Excel 所需的运行组件。
 
 便携使用可下载 `VoMSupport-Windows-x64.zip`，完整解压到可写目录后运行 `魔之谷客服.exe`。
 

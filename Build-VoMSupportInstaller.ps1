@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$PayloadZip,
     [Parameter(Mandatory)][string]$NsisCompiler,
     [string]$CrtDirectory,
-    [string]$OutputDirectory
+    [string]$OutputDirectory,
+    [ValidateRange(1,65535)][int]$SetupRevision = 2
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,8 +30,10 @@ if (!$OutputDirectory) {
     $OutputDirectory = Join-Path $base '.build/vom-support/installer'
 }
 $null = New-Item -ItemType Directory -Path $OutputDirectory -Force
-$target = Join-Path (Resolve-Path -LiteralPath $OutputDirectory).Path 'VoMSupport-Setup-Windows-x64.exe'
+# 安装向导修订独立于应用版本，保留同版本已发布的原下载文件。
+$name = if ($SetupRevision -eq 1) { 'VoMSupport-Setup-Windows-x64.exe' } else { "VoMSupport-Setup-Windows-x64-r$SetupRevision.exe" }
+$target = Join-Path (Resolve-Path -LiteralPath $OutputDirectory).Path $name
 # 仅将经过校验的发行目录作为安装输入；本机客服设置与运行数据均不在安装源内。
-& $compiler /INPUTCHARSET UTF8 "/DVERSION=$($release.version)" "/DPACKAGE=$payload" "/DCRT=$crt" "/DOUTPUT=$target" (Join-Path $PSScriptRoot 'VoMSupportInstaller.nsi')
+& $compiler /INPUTCHARSET UTF8 "/DVERSION=$($release.version)" "/DSETUP_REVISION=$SetupRevision" "/DPACKAGE=$payload" "/DCRT=$crt" "/DOUTPUT=$target" (Join-Path $PSScriptRoot 'VoMSupportInstaller.nsi')
 if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $target -PathType Leaf)) { throw 'Windows 安装程序构建失败。' }
 Get-Item -LiteralPath $target
