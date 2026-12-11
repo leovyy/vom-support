@@ -461,7 +461,10 @@ class FloatingBall:
             return
         if result.get("kind") == "ignore":
             return
-        result = {**result, "people": update.case.people()}
+        card = self.cards.get(card_key)
+        # 新增同问玩家只补名字，沿用原有答复步骤；真正的续答使用自己的消息修订号。
+        step_revision = card.result.get("archiveRevision", card.revision) if update.joined and card else update.revision
+        result = {**result, "people": update.case.people(), "archiveRevision": step_revision}
         archive = getattr(self, "archive", None)
         if archive:
             shots = [update.case.original.evidence, *(part.evidence for part in update.case.supplements)]
@@ -472,7 +475,6 @@ class FloatingBall:
                       researched=bool(result.get("researchPerformed")), history=result.get("historyMatches", 0),
                       sources=len(result.get("sources", [])), mode=result.get("modelMode", os.environ.get("VOM_SUPPORT_HARNESS", "api")),
                       reproduction=(result.get("reproduction") or {}).get("state", ""))
-        card = self.cards.get(card_key)
         if card:
             if card.result.get("modelCompleted") and not result.get("modelCompleted"):
                 # 更新失败时保留上一版有效草稿，便于客服继续核对。
@@ -735,7 +737,8 @@ class FloatingBall:
         elif not result.get("modelCompleted"):
             writer = "待人工核对"
         entry = AnswerRecord(case, revision, group, "、".join(result.get("people") or ["昵称待核对"]),
-                             question, result.get("reply", ""), writer, version, kind, time.time())
+                             question, result.get("reply", ""), writer, version, kind, time.time(),
+                             step_revision=result.get("archiveRevision", 0))
         self.archive_pool.submit(self.archive.write, entry, tuple(captures))
         self.flush_archive(schedule=False)
 

@@ -28,6 +28,7 @@ class AnswerRecord:
     kind: str
     timestamp: float
     evidence: str = ""
+    step_revision: int = 0
 
 
 class SupportArchive:
