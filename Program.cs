@@ -27,6 +27,7 @@ builder.Services.AddSingleton<WeComAccess>();
 builder.Services.AddHostedService<ArchiveWorker>();
 builder.Services.AddHostedService<MoectHistoryWorker>();
 builder.Services.AddSingleton<ReplyEngine>();
+builder.Services.AddSingleton<ProjectWorkspace>();
 builder.Services.AddSingleton<DesktopSupport>();
 builder.Services.AddSingleton<DesktopReproduction>();
 builder.Services.AddHostedService(services => services.GetRequiredService<ReplyEngine>());
@@ -125,6 +126,15 @@ app.MapGet("/probe", (HttpContext context, SupportStore store, ArchiveHealth hea
         moectHistoryCount = state.MoectMessages.Count(x => x.Room == options.MoectHistory.Session) });
 });
 
+app.MapPost("/desktop/project", (HttpContext ctx, DesktopSupport desktop, ProjectWorkspace project, ProjectSelection input) =>
+{
+    if (!Local(ctx) || !desktop.Authorize(ctx.Request.Headers["X-Desktop-Key"].ToString()))
+        return Results.NotFound();
+    try { return Results.Ok(input.Root is null ? project.Describe() : project.Save(input.Root)); }
+    catch (ArgumentException) { return Results.Ok(new { error = "请选择包含 PoooMu_C 和 PoooMu_Server 源码的项目根目录。" }); }
+    catch (Exception error) when (error is IOException or UnauthorizedAccessException or NotSupportedException)
+    { return Results.Ok(new { error = "项目设置暂时无法保存，请检查本机存储权限。" }); }
+});
 app.MapPost("/desktop/draft", async (HttpContext ctx, DesktopSupport desktop, DesktopQuestion input) =>
 {
     if (!Local(ctx) || !desktop.Authorize(ctx.Request.Headers["X-Desktop-Key"].ToString()))

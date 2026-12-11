@@ -10,16 +10,19 @@ internal sealed record ReproductionCheck(string Name, string Coverage, string Ba
 internal sealed record ReproductionResult(string Check, string State, string Coverage, string Basis,
     string JobId = "", string PlayerRelease = "", int? ExitCode = null);
 
-internal sealed class DesktopReproduction(IWebHostEnvironment environment, ILogger<DesktopReproduction> log)
+internal sealed class DesktopReproduction(ProjectWorkspace project, ILogger<DesktopReproduction> log)
 {
-    private readonly string workspace = Path.GetFullPath(Path.Combine(environment.ContentRootPath, "../.."));
     // 只向客服开放有对应玩家版本入口的检查。开发构建不作为玩家包实测的替代。
     public static readonly ReproductionCheck[] Checks = [
         new("PlayerBuffDuration", "Buff 倒计时显示、刷新、移除及错误回包处理", "已核验 Windows 玩家包，隔离协议夹具；不测服务端攻防数值"),
     ];
 
-    public string CurrentPlayerRelease()
+    public string CurrentPlayerRelease() => CurrentPlayerRelease(project.ActiveRoot);
+
+    private static string CurrentPlayerRelease(string? workspace)
     {
+        if (workspace is null || !File.Exists(Path.Combine(workspace, "tools", "Start-AgentBridge.ps1")))
+            return "";
         try
         {
             using var settings = JsonDocument.Parse(File.ReadAllText(Path.Combine(workspace,
@@ -40,8 +43,10 @@ internal sealed class DesktopReproduction(IWebHostEnvironment environment, ILogg
         var check = Array.Find(Checks, check => check.Name == input.Check);
         if (check is null || input.RequestId is not { Length: 32 } || !Regex.IsMatch(input.RequestId, "^[a-f0-9]{32}$"))
             return null;
-        var release = CurrentPlayerRelease();
-        if (release.Length == 0 || release != input.Release)
+        // 一次实测始终跟随发起时的工作区，路径切换不改变进行中的任务。
+        var workspace = project.ActiveRoot;
+        var release = CurrentPlayerRelease(workspace);
+        if (workspace is null || release.Length == 0 || release != input.Release)
             return new(check.Name, "version-unavailable", check.Coverage, check.Basis);
 
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(stop);
@@ -50,8 +55,8 @@ internal sealed class DesktopReproduction(IWebHostEnvironment environment, ILogg
         var jobId = "";
         try
         {
-            await Call("qijimu_status", new { }, ct);
-            var job = await Call("qijimu_check", new { step = check.Name, filter = release, requestKey = "support-" + input.RequestId }, ct);
+            await Call(workspace, "qijimu_status", new { }, ct);
+            var job = await Call(workspace, "qijimu_check", new { step = check.Name, filter = release, requestKey = "support-" + input.RequestId }, ct);
             jobId = Read(job, "jobId");
             if (!Regex.IsMatch(jobId, "^[a-f0-9]{32}$"))
                 return new(check.Name, "unavailable", check.Coverage, check.Basis);
@@ -59,7 +64,7 @@ internal sealed class DesktopReproduction(IWebHostEnvironment environment, ILogg
             while (true)
             {
                 await Task.Delay(TimeSpan.FromSeconds(2), ct);
-                var status = Receipt(jobId);
+                var status = Receipt(workspace, jobId);
                 if (status is not null && status.State != "pending")
                     return status;
             }
@@ -77,7 +82,9 @@ internal sealed class DesktopReproduction(IWebHostEnvironment environment, ILogg
         }
     }
 
-    public ReproductionResult? Receipt(string jobId)
+    public ReproductionResult? Receipt(string jobId) => project.ActiveRoot is { } root ? Receipt(root, jobId) : null;
+
+    private static ReproductionResult? Receipt(string workspace, string jobId)
     {
         if (!Regex.IsMatch(jobId, "^[a-f0-9]{32}$"))
             return null;
@@ -106,7 +113,7 @@ internal sealed class DesktopReproduction(IWebHostEnvironment environment, ILogg
         { return null; }
     }
 
-    private async Task<JsonElement> Call(string tool, object arguments, CancellationToken ct)
+    private async Task<JsonElement> Call(string workspace, string tool, object arguments, CancellationToken ct)
     {
         var host = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell/v1.0/powershell.exe");
         var info = new ProcessStartInfo(host) { UseShellExecute = false, CreateNoWindow = true,

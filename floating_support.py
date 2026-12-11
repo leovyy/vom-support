@@ -14,7 +14,7 @@ import re
 import sys
 import time
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 from uuid import uuid4
 
 from PIL import Image, ImageTk
@@ -63,13 +63,18 @@ class DraftCard:
     chat: list = field(default_factory=list)
     chat_busy: bool = False
     revision: int = 0
+    project_generation: int = 0
 
 
 class FloatingBall:
-    def __init__(self, root, probe, draft, receipt=None, ask=None):
+    def __init__(self, root, probe, draft, receipt=None, ask=None, project=None):
         self.root, self.probe, self.draft = root, probe, draft
         self.receipt = receipt
         self.ask = ask
+        self.project = project
+        self.project_changing = False
+        self.project_generation = 0
+        self.settings_dialog = None
         self.archive = SupportArchive(runtime_path() / "客服归档")
         self.archive_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="support-archive")
         self.chat_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="support-chat")
@@ -432,7 +437,7 @@ class FloatingBall:
         self.next_reply()
 
     def next_reply(self):
-        if self.generating or not self.pending:
+        if self.generating or self.project_changing or not self.pending:
             return
         self.generating = True
         card_key, (timeline, name, update) = self.pending.popitem(last=False)
@@ -491,7 +496,8 @@ class FloatingBall:
             self.record("draft_updated", popup=False, **fields)
             self.track_reproduction(card_key, card)
             return
-        card = DraftCard(card_key[0], name, result, update.case.id, revision=update.revision)
+        card = DraftCard(card_key[0], name, result, update.case.id, revision=update.revision,
+                         project_generation=self.project_generation)
         self.cards[card_key] = card
         if len(self.cards) > 120:
             expired, _ = self.cards.popitem(last=False)
@@ -696,7 +702,10 @@ class FloatingBall:
 
     def start_chat(self, card, question):
         context = card.result.get("context")
-        if not self.ask or not context:
+        if not self.ask or not context or self.project_changing:
+            return False
+        if card.project_generation != self.project_generation:
+            self.set_status("这条草稿关联修改前的项目目录，请在新问题中核对当前源码。")
             return False
         history = [dict(item) for item in card.chat if item.get("answer")]
         turn = {"question": question}
@@ -790,7 +799,7 @@ class FloatingBall:
             menu.add_command(label="查看最近草稿", command=lambda: self.show_panel(recent=True))
         if self.archive.open_path.is_file():
             menu.add_command(label="打开问答 Excel", command=lambda: os.startfile(self.archive.open_path))
-        menu.add_command(label="模型设置", command=self.model_settings)
+        menu.add_command(label="设置", command=self.model_settings)
         if os.environ.get("VOM_FLOAT_UPDATES"):
             menu.add_command(label="应用更新", command=self.update_dialog)
         menu.add_command(label="停止全部读取", command=self.stop_all)
@@ -841,12 +850,19 @@ class FloatingBall:
         refresh()
 
     def model_settings(self):
+        if self.settings_dialog and self.settings_dialog.winfo_exists():
+            self.settings_dialog.lift()
+            self.settings_dialog.focus_set()
+            return
         dialog = tk.Toplevel(self.root)
-        dialog.title("客服模型设置")
+        self.settings_dialog = dialog
+        dialog.title("客服助手设置")
         dialog.attributes("-topmost", True)
         dialog.resizable(False, False)
         body = ttk.Frame(dialog, padding=16)
         body.pack(fill="both")
+        if self.project:
+            self.project_settings(dialog, body)
         try:
             mode, url, model, key = read_settings()
         except (OSError, ValueError, KeyError):
@@ -884,7 +900,68 @@ class FloatingBall:
 
         selector.bind("<<ComboboxSelected>>", refresh_fields)
         refresh_fields()
-        ttk.Button(body, text="保存设置", command=save).pack(anchor="e", pady=(10, 0))
+        ttk.Button(body, text="保存模型设置", command=save).pack(anchor="e", pady=(10, 0))
+
+    def project_settings(self, dialog, body):
+        ttk.Label(body, text="项目根目录").pack(anchor="w", pady=(0, 5))
+        row = ttk.Frame(body)
+        row.pack(fill="x")
+        location = tk.StringVar(master=dialog)
+        entry = ttk.Entry(row, textvariable=location, state="readonly", width=34)
+        entry.pack(side="left", fill="x", expand=True)
+        feedback = ttk.Label(body, text="正在读取项目设置…", wraplength=350, justify="left")
+        feedback.pack(anchor="w", pady=(6, 12))
+        ttk.Separator(body).pack(fill="x", pady=(0, 13))
+
+        def fetch(path=None):
+            previous = location.get()
+            if path is not None:
+                if self.generating or self.pending or any(card.chat_busy or
+                        (card.result.get("reproduction") or {}).get("state") == "pending" for card in self.cards.values()):
+                    feedback.configure(text="当前答复或实测正在进行，结束后可以切换项目。")
+                    return
+                self.project_changing = True
+                feedback.configure(text="正在检查并保存项目目录…")
+            browse.state(["disabled"])
+            future = self.chat_pool.submit(self.project, path)
+
+            def finish():
+                if not future.done():
+                    self.root.after(75, finish)
+                    return
+                if path is not None:
+                    self.project_changing = False
+                try:
+                    state = future.result()
+                except (OSError, ValueError):
+                    state = {"error": "暂时无法连接本机客服服务，请稍后重试。"}
+                if path is not None and state.get("ready") and state.get("root", "").casefold() != previous.casefold():
+                    # 原群继续监听；旧项目草稿留在归档，不把它的续答带到新项目。
+                    self.project_generation += 1
+                    for _, timeline in self.groups.values():
+                        timeline.open_cases.clear()
+                        timeline.shared_questions.clear()
+                    self.set_status("项目目录已保存，下一条问题使用新项目源码。")
+                self.next_reply()
+                if dialog.winfo_exists():
+                    if "root" in state:
+                        location.set(state["root"])
+                        entry.xview_moveto(1)
+                    feedback.configure(text=state.get("error") or state.get("message", ""))
+                    browse.state(["!disabled"])
+
+            self.root.after(75, finish)
+
+        def choose():
+            current = location.get()
+            picked = filedialog.askdirectory(parent=dialog, title="选择游戏源码根目录", mustexist=True,
+                                             initialdir=current if current and Path(current).is_dir() else None)
+            if picked:
+                fetch(picked)
+
+        browse = ttk.Button(row, text="选择文件夹…", command=choose)
+        browse.pack(side="right", padx=(8, 0))
+        fetch()
 
     def stop_all(self):
         self.groups.clear()
@@ -949,11 +1026,14 @@ def main():
     endpoint = f"http://127.0.0.1:{args.port}"
     ball = FloatingBall(root, probe, lambda name, update, previous: request_draft(endpoint, token, name, update, previous),
                         lambda job: post(endpoint, token, "/desktop/reproduce/status", {"jobId": job}, timeout=3),
-                        lambda context, history, question: ask_draft(endpoint, token, context, history, question))
+                        lambda context, history, question: ask_draft(endpoint, token, context, history, question),
+                        lambda path: post(endpoint, token, "/desktop/project", {"root": path}, timeout=6))
     root.protocol("WM_DELETE_WINDOW", ball.close)
     resume = os.environ.pop("VOM_FLOAT_RESUME_GROUP", "")
     if resume:
         ball.resume_bound_group(resume)
+    if os.environ.get("VOM_FLOAT_PROJECT_SETUP") == "1":
+        root.after(450, ball.model_settings)
     root.mainloop()
     return 0
 

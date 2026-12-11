@@ -66,6 +66,8 @@ class GroupFollowup(unittest.TestCase):
         first = timeline.track_feedback(root, [])
         ball = object.__new__(FloatingBall)
         ball.groups, ball.cards, ball.alerts = {"group": (None, timeline)}, OrderedDict(), deque()
+        # 本夹具直接构造对象，补齐正常启动时初始化的项目会话编号。
+        ball.project_generation = 0
         ball.unread_updates = OrderedDict()
         ball.panel = SimpleNamespace(winfo_viewable=lambda: True)
         events, redraw, updates = [], [], []

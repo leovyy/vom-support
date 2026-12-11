@@ -8,7 +8,7 @@ internal sealed record KnowledgeCard(string Title, string[] Keywords, string Bas
     string Document = "", string ParagraphPrefix = "");
 
 internal sealed class ReplyEngine(SupportOptions options, SupportStore store, IHttpClientFactory clients,
-    IWebHostEnvironment environment, ILogger<ReplyEngine> log) : BackgroundService
+    IWebHostEnvironment environment, ILogger<ReplyEngine> log, ProjectWorkspace project) : BackgroundService
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly Regex PrivateData = new(
@@ -180,7 +180,10 @@ internal sealed class ReplyEngine(SupportOptions options, SupportStore store, IH
     {
         if (card.Document.Length == 0 || card.ParagraphPrefix.Length == 0)
             return new(card.Title, card.Excerpt, card.Basis);
-        var root = Path.GetFullPath(Path.Combine(environment.ContentRootPath, "../../docs"));
+        // 项目源码与应用目录分离，文档始终取自当前选定项目。
+        if (project.ActiveRoot is not { } workspace)
+            return new(card.Title, card.Excerpt, card.Basis);
+        var root = Path.Combine(workspace, "docs");
         var document = Path.GetFullPath(Path.Combine(root, card.Document));
         var relative = Path.GetRelativePath(root, document);
         if (Path.IsPathRooted(relative) || relative.Equals("..") ||

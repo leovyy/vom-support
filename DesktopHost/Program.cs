@@ -29,11 +29,17 @@ internal static partial class Program
     private static async Task Run()
     {
         var appRoot = AppContext.BaseDirectory;
-        var project = FindWorkspace();
-        var runtime = project is null ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VoMSupport")
-            : Path.Combine(project, ".build", "vom-support", "floating");
-        var support = project is null ? Path.Combine(appRoot, "backend") : Path.Combine(project, "tools", "VoMSupport");
+        var nestedProject = FindWorkspace();
+        var project = Environment.GetEnvironmentVariable("VOM_PROJECT_ROOT") ?? nestedProject;
+        var profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VoMSupport");
+        var projectSettings = Path.Combine(profile, "project-settings.json");
+        var existingRuntime = nestedProject is null ? null : Path.Combine(nestedProject, ".build", "vom-support", "floating");
+        // 有旧档时继续使用已被项目忽略的开发运行目录；新安装统一写入 Windows 本机目录。
+        var runtime = HasRuntime(profile) || existingRuntime is null || !HasRuntime(existingRuntime) ? profile : existingRuntime;
+        Directory.CreateDirectory(Path.Combine(runtime, "客服归档", "聊天截图"));
+        Directory.CreateDirectory(Path.Combine(runtime, "jobs"));
         var portable = Path.Combine(appRoot, "backend", "VoMSupport.exe");
+        var support = File.Exists(portable) || project is null ? Path.Combine(appRoot, "backend") : Path.Combine(project, "tools", "VoMSupport");
         var dotnet = project is null ? "" : Path.Combine(project, "Environment", "Development", "Tools", "dotnet", "dotnet.exe");
         var dll = Path.Combine(appRoot, "backend", "VoMSupport.dll");
         var desktop = Path.Combine(appRoot, "ui", "VoMSupportFloat.exe");
@@ -57,13 +63,18 @@ internal static partial class Program
         backend.Environment["Support__Archive__Enabled"] = "false";
         backend.Environment["Support__WeCom__CorpId"] = "";
         backend.Environment["Support__Desktop__Token"] = key;
+        backend.Environment["Support__Desktop__ProjectSettings"] = projectSettings;
+        backend.Environment["Support__Desktop__ProjectRoot"] = project ?? "";
         backend.Environment["Support__DataDirectory"] = Path.Combine(runtime, $"state-{port}");
         backend.Environment.Remove("VOM_AGENT_API_KEY");
         backend.Environment.Remove("DEEPSEEK_API_KEY");
         var rg = Path.Combine(appRoot, "tools", "rg.exe");
         if (File.Exists(rg))
             backend.Environment["Support__Desktop__Ripgrep"] = rg;
-        var export = project is null ? Path.Combine(runtime, "history") : Path.Combine(project, ".build", "vom-support", "moect-export");
+        var export = Path.Combine(runtime, "history");
+        var oldExport = existingRuntime is null ? "" : Path.Combine(existingRuntime, "..", "moect-export");
+        if (!File.Exists(Path.Combine(export, "html-baseline-local.jsonl")) && Directory.Exists(oldExport))
+            export = Path.GetFullPath(oldExport);
         var baseline = Path.Combine(export, "html-baseline-local.jsonl");
         var title = "";
         if (File.Exists(baseline))
@@ -96,6 +107,8 @@ internal static partial class Program
                 Hidden(python, appRoot, "-E", "-s", "-B", desktopEntry, "--port", port.ToString());
             ui.Environment["VOM_DESKTOP_KEY"] = key;
             ui.Environment["VOM_FLOAT_RUNTIME"] = runtime;
+            if (project is null && !File.Exists(projectSettings))
+                ui.Environment["VOM_FLOAT_PROJECT_SETUP"] = "1";
             if (bundled)
                 ui.Environment["VOM_PORTABLE_RUNTIME"] = "1";
             if (File.Exists(Path.Combine(appRoot, "release.json")))
@@ -160,12 +173,13 @@ internal static partial class Program
 
     private static string? FindWorkspace()
     {
-        var selected = Environment.GetEnvironmentVariable("VOM_PROJECT_ROOT");
-        if (!string.IsNullOrWhiteSpace(selected) && Directory.Exists(Path.Combine(selected, "PoooMu_Server")))
-            return Path.GetFullPath(selected);
         for (var current = new DirectoryInfo(AppContext.BaseDirectory); current is not null; current = current.Parent)
-            if (File.Exists(Path.Combine(current.FullName, "tools", "VoMSupport", "VoMSupport.csproj")))
+            if (Directory.Exists(Path.Combine(current.FullName, "PoooMu_C", "Client.Main")) &&
+                Directory.Exists(Path.Combine(current.FullName, "PoooMu_Server", "src", "GameLogic")))
                 return current.FullName;
         return null;
     }
+
+    private static bool HasRuntime(string root) => File.Exists(Path.Combine(root, "group-bindings.json")) ||
+        File.Exists(Path.Combine(root, "model-settings.json")) || Directory.Exists(Path.Combine(root, "state-5208"));
 }

@@ -5,14 +5,15 @@ using System.Text.RegularExpressions;
 
 namespace VoMSupport;
 
-internal sealed record DesktopSupportOptions(string Token = "", string HistoryTitle = "", string Ripgrep = "rg");
+internal sealed record DesktopSupportOptions(string Token = "", string HistoryTitle = "", string Ripgrep = "rg",
+    string ProjectRoot = "", string ProjectSettings = "");
 internal sealed record DesktopLine(string Text, string Sender, string? OcrAlternate = null, bool OcrUncertain = false);
 internal sealed record DesktopQuestion(string Group, DesktopLine[] Lines, int? RootIndex = null,
     string? PreviousDraft = null, bool AgentResearch = false);
 internal sealed record ResearchRecipeRequest(string Action, string? Id, string? Query, JsonElement Plan);
 
 internal sealed class DesktopSupport(SupportOptions options, SupportStore store,
-    IWebHostEnvironment environment, ILogger<DesktopSupport> log, DesktopReproduction reproduction)
+    IWebHostEnvironment environment, ILogger<DesktopSupport> log, DesktopReproduction reproduction, ProjectWorkspace project)
 {
     private static readonly Regex UsefulWord = new(@"[\p{IsCJKUnifiedIdeographs}]{2,}|[a-zA-Z][a-zA-Z0-9_]{2,}",
         RegexOptions.CultureInvariant);
@@ -20,7 +21,6 @@ internal sealed class DesktopSupport(SupportOptions options, SupportStore store,
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex OtherPlatform = new(@"安卓|Android|iOS|苹果|手机端|移动端|MacOS",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-    private readonly string workspace = Path.GetFullPath(Path.Combine(environment.ContentRootPath, "../.."));
 
     public bool Authorize(string supplied)
     {
@@ -56,8 +56,9 @@ internal sealed class DesktopSupport(SupportOptions options, SupportStore store,
         // 补充可能只有症状或条件，检索时保留原题术语，兼顾新证据。
         var terms = followup ? Terms(text).Take(5).Concat(Terms(latest)).Distinct().Take(10).ToArray() : Terms(text);
         var past = FindPast(history, terms);
-        var localArtifact = LocalOnlineArtifactVersion();
-        var version = localArtifact.Length == 0
+        var workspace = project.ActiveRoot;
+        var localArtifact = workspace is null ? "" : LocalOnlineArtifactVersion(workspace);
+        var version = workspace is null ? "本机项目源码暂不可用，线上实际运行版本待核实。" : localArtifact.Length == 0
             ? "当前证据来自本地工作区，线上实际运行版本未核实。"
             : $"本机 Online/Server 包为 {localArtifact}，线上实际运行版本未核实。本地源码可能有未上线改动。";
 
@@ -81,7 +82,7 @@ internal sealed class DesktopSupport(SupportOptions options, SupportStore store,
         var automaticCheck = canonicalPlayerIssue && !ocrAmbiguous && TimerIssue.IsMatch(symptom)
             ? "PlayerBuffDuration" : "";
         // 只读项目维护的群聊话术，模型不继承历史客服回答中的具体规则和承诺。
-        var styleGuide = LocalStyle();
+        var styleGuide = LocalStyle(workspace);
         return new
         {
             question = text, transcript, historicalChat = oldAnswers, version, evidence,
@@ -101,6 +102,8 @@ internal sealed class DesktopSupport(SupportOptions options, SupportStore store,
     public async Task<SourceNote[]> Search(ResearchTool tool, CancellationToken stop, bool persist = true)
     {
         var research = Research();
+        if (research is null)
+            return [];
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
@@ -117,14 +120,18 @@ internal sealed class DesktopSupport(SupportOptions options, SupportStore store,
         }
     }
 
-    private SourceResearch Research() => new(workspace, options.Desktop.Ripgrep, options.DataDirectory.Length > 0
-        ? options.DataDirectory : Path.Combine(workspace, ".build/vom-support/runtime"));
+    private SourceResearch? Research() => project.ActiveRoot is { } root
+        ? new(root, options.Desktop.Ripgrep, options.DataDirectory.Length > 0
+            ? options.DataDirectory : Path.Combine(root, ".build/vom-support/runtime")) : null;
 
-    private string LocalStyle()
+    private string LocalStyle(string? root)
     {
         try
         {
-            var raw = File.ReadAllText(Path.Combine(environment.ContentRootPath, "knowledge/群客服答复风格.md"));
+            // 项目可能带本机维护的话术资料；独立运行时使用随应用部署的资料。
+            const string relative = "knowledge/群客服答复风格.md";
+            var local = root is null ? "" : Path.Combine(root, "tools/VoMSupport", relative);
+            var raw = File.ReadAllText(File.Exists(local) ? local : Path.Combine(environment.ContentRootPath, relative));
             var outgoing = raw.Split("## 样本来源", StringSplitOptions.None)[0];
             return outgoing[..Math.Min(outgoing.Length, 2200)];
         }
@@ -134,6 +141,8 @@ internal sealed class DesktopSupport(SupportOptions options, SupportStore store,
     public async Task<object?> Recipe(ResearchRecipeRequest request, CancellationToken stop)
     {
         var research = Research();
+        if (research is null)
+            return null;
         // 创建、发现和重放是同一资源；重放每次读当前源码，历史报告不能覆盖本次证据。
         if (request.Action == "create" && SourceResearch.ParsePlan(request.Plan) is { } tool && tool.Title.Length >= 2)
             return new { id = research.SaveTool(tool), tool.Title, tool.Steps };
@@ -166,7 +175,7 @@ internal sealed class DesktopSupport(SupportOptions options, SupportStore store,
             .Where(x => x is not ("为什么" or "怎么办" or "有没有" or "能不能"))
             .Distinct(StringComparer.OrdinalIgnoreCase).Take(10).ToArray();
 
-    private string LocalOnlineArtifactVersion()
+    private static string LocalOnlineArtifactVersion(string workspace)
     {
         var path = Path.Combine(workspace, "Latest/Online/Server/.mu-latest.json");
         try
