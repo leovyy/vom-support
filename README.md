@@ -4,7 +4,7 @@
 
 ## 下载与更新
 
-首次安装请使用 [Windows x64 安装包 1.0.3（推荐）](https://github.com/leovyy/vom-support/releases/download/v1.0.3/VoMSupport-Setup-Windows-x64-r4.exe)。可以选择安装目录，安装后自动创建桌面和开始菜单快捷方式。悬浮球不在当前屏幕时，再打开桌面快捷方式即可找回。
+首次安装请使用 [Windows x64 安装包 1.0.4（推荐）](https://github.com/leovyy/vom-support/releases/download/v1.0.4/VoMSupport-Setup-Windows-x64-r5.exe)。可以选择安装目录，安装后自动创建桌面和开始菜单快捷方式。悬浮球不在当前屏幕时，再打开桌面快捷方式即可找回。
 
 便携使用可下载 `VoMSupport-Windows-x64.zip`，完整解压到可写目录后运行 `魔之谷客服.exe`。
 
@@ -13,8 +13,9 @@
 ## 模型和项目资料
 
 - 悬浮球右键「设置 → 模型连接」支持兼容 API、已登录的 Codex、MCP 回填和仅提示。「读取模型」加载候选列表，「验证连接」用当前选择完成一条短对话或 MCP 测试回填，成功后显示验证时间。「保存设置」应用于下一条玩家反馈，API 密钥使用 Windows DPAPI 保存。
-- 应用使用本地截图和离线 OCR，支持已打开的独立微信群窗口。等待同一群重新打开时会恢复已保存的绑定。
+- 应用使用 Windows 窗口捕获和离线 OCR。已绑定的微信群窗口被其他应用遮住时，仍可读取它提供的画面。群窗口最小化或隐藏后保留绑定并提示等待，恢复或重新打开原群后自动继续。
 - 在悬浮球右键菜单点「设置 → 项目根目录 → 选择文件夹」，选中包含 `PoooMu_C` 和 `PoooMu_Server` 的游戏源码根目录。路径保存在 `%LOCALAPPDATA%\VoMSupport\project-settings.json`，选择成功后下一条问题立即使用该目录。应用可解压到任意可写目录；新的台账、截图和运行目录由助手在同一个 Windows 本机数据目录自动创建。
+- 助手读取项目玩家包和已签名的 Windows、安卓正式渠道。发现版本变化后提示客服，并隔离待复查知识；只有能核对当前版本的证据才恢复缓存命中。项目的人工验收知识可保存在 `.build/vom-support/knowledge/verified-player-faq.json`，本机知识和玩家记录独立存储。
 - 需要按玩家版本实测时，使用选定项目现有的玩家包配置和 `tools/Start-AgentBridge.ps1` 接口。独立运行应用所需的文件由发布包提供。
 - 企业微信侧栏需要企业自建应用、可信 HTTPS 域名及单独的 `support.example.json` 配置。模型设置不会代替管理员开通企业微信权限。
 
@@ -28,4 +29,5 @@
 
 - [Pi Agent Core](https://github.com/earendil-works/pi/tree/main/packages/agent)
 - [RapidOCR](https://github.com/RapidAI/RapidOCR)
+- [WGCapture](https://github.com/spartan3661/WGCapture)
 - [SKIT 企业微信 SDK](https://github.com/fudiwei/DotNetCore.SKIT.FlurlHttpClient.Wechat)

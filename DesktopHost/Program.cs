@@ -20,6 +20,8 @@ internal static partial class Program
         }
         if (args.Length == 2 && args[0] == "--prepare-install")
             return DesktopInstance.PrepareInstall(args[1]);
+        if (args.Length == 3 && args[0] == "--read-player-classes")
+            return PlayerFacts.ReadClasses(args[1], args[2]);
         using var instance = new Mutex(false, DesktopInstance.MutexName);
         var acquired = false;
         try
@@ -128,6 +130,7 @@ internal static partial class Program
                 Hidden(python, appRoot, "-E", "-s", "-B", desktopEntry, "--port", port.ToString());
             ui.Environment["VOM_DESKTOP_KEY"] = key;
             ui.Environment["VOM_FLOAT_RUNTIME"] = runtime;
+            ui.Environment["VOM_DESKTOP_HOST"] = Environment.ProcessPath ?? "";
             // 打开快捷方式时由原窗口处理唤回，避免启动第二个后台或重建现有草稿。
             ui.Environment["VOM_FLOAT_ACTIVATION"] = DesktopInstance.ShowName;
             ui.Environment["VOM_FLOAT_ACTIVATION_ACK"] = DesktopInstance.DisplayedName;

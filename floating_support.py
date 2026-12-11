@@ -25,6 +25,7 @@ from desktop_alpha import FloatingAlpha
 from floating_motion import animate, animations_enabled, ease_out, keyed_sprite
 from model_settings import apply_settings, read_settings, runtime_path
 from model_settings_panel import ModelSettingsPanel
+from player_knowledge import PlayerKnowledge
 from support_archive import AnswerRecord, SupportArchive
 from support_panel import DraftPanel
 from support_harness import post, run_harness
@@ -39,12 +40,26 @@ MASK = "#ff00ff"
 VISUALS = Path(__file__).resolve().with_name("visuals")
 MOTION = {"capture": 216, "release": 190, "popup": 183, "update": 230}
 
-def request_draft(endpoint, token, name, update, previous=""):
+def request_draft(endpoint, token, name, update, previous="", knowledge=None):
     payload = {"group": name, "lines": update.lines, "agentResearch": True}
-    if update.root_index < len(update.lines) - 1:
+    first = update.root_index == len(update.lines) - 1
+    text = update.case.original.text
+    usable = first and not update.case.original.uncertain and not update.case.original.alternate
+    if knowledge and usable and (hit := knowledge.hit(text)):
+        return {**hit, "people": update.case.people(), "context": {"question": text, **hit}}
+    if not first:
         payload.update(rootIndex=update.root_index, previousDraft=previous)
     question = post(endpoint, token, "/desktop/draft", payload)
+    marker = knowledge.marker() if knowledge else ""
+    if knowledge and usable:
+        question["knowledgeLookupTerms"] = knowledge.hints(text)
     result = run_harness(question, endpoint, token, runtime_path())
+    if knowledge and usable:
+        result["cacheValidatedScope"] = question.get("automaticCheck") == "PlayerBuffDuration" and bool(result.get("sources"))
+        try:
+            knowledge.observe(update.case.id, text, result, marker)
+        except OSError:
+            pass
     return {**result, "supplement": question.get("latestSupplement", ""),
             "context": question, "people": update.case.people(),
             "ocrAmbiguous": question.get("ocrAmbiguous", False),
@@ -54,6 +69,17 @@ def request_draft(endpoint, token, name, update, previous=""):
 def ask_draft(endpoint, token, context, history, question):
     prompt = {**context, "operatorQuestion": question, "operatorConversation": history[-5:], "automaticCheck": ""}
     return run_harness(prompt, endpoint, token, runtime_path())
+
+
+def review_knowledge(endpoint, token, point):
+    # 使用独立的查证任务，用户聊天、旧草稿和本次复核结果都不会写回群。
+    payload = {"group": "客服知识复查", "lines": [{"text": point["question"], "sender": "knowledge-review"}],
+               "agentResearch": True}
+    question = post(endpoint, token, "/desktop/draft", payload)
+    question["knowledgeReview"] = True
+    result = run_harness(question, endpoint, token, runtime_path())
+    result["cacheValidatedScope"] = question.get("automaticCheck") == "PlayerBuffDuration" and bool(result.get("sources"))
+    return result
 
 
 @dataclass
@@ -69,11 +95,19 @@ class DraftCard:
 
 
 class FloatingBall:
-    def __init__(self, root, probe, draft, receipt=None, ask=None, project=None):
+    def __init__(self, root, probe, draft, receipt=None, ask=None, project=None, knowledge=None, audit=None):
         self.root, self.probe, self.draft = root, probe, draft
         self.receipt = receipt
         self.ask = ask
         self.project = project
+        self.knowledge, self.audit_knowledge = knowledge, audit
+        self.knowledge_notice = ""
+        self.knowledge_unread = False
+        self.knowledge_toast = None
+        self.knowledge_busy = False
+        self.review_busy = False
+        self.knowledge_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="support-knowledge")
+        self.review_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="knowledge-review")
         self.project_changing = False
         self.project_generation = 0
         self.settings_dialog = None
@@ -146,6 +180,8 @@ class FloatingBall:
         root.after(150, self.drain)
         root.after(850, self.poll)
         root.after(500, self.flush_archive)
+        if knowledge and project:
+            root.after(3500, self.poll_knowledge)
         self.record("ready", mode=os.environ.get("VOM_SUPPORT_HARNESS", "api"))
 
     def record(self, event, **counts):
@@ -164,16 +200,76 @@ class FloatingBall:
     def set_status(self, message):
         self.status = message
         if self.panel and self.panel.winfo_exists() and self.status_text is not None:
-            self.status_text.configure(text=message)
+            self.status_text.configure(text=self.status_line())
         if not self.press:
             self.base_ball()
+
+    def status_line(self):
+        return "\n".join(part for part in (self.status, self.knowledge_notice) if part)
+
+    def poll_knowledge(self):
+        if self.closed:
+            return
+        if not self.knowledge_busy and not self.project_changing:
+            self.knowledge_busy = True
+            allow_review = not self.review_busy and os.environ.get("VOM_SUPPORT_HARNESS", "api") != "none"
+
+            def work():
+                try:
+                    settings = self.project(None)
+                    status = self.knowledge.refresh(settings.get("root") if settings.get("ready") else None, allow_review)
+                    self.events.put(("knowledge-status", status))
+                except (OSError, ValueError, TypeError, KeyError):
+                    self.knowledge.invalidate()
+                finally:
+                    self.events.put(("knowledge-done", None))
+
+            self.knowledge_pool.submit(work)
+        self.root.after(30000, self.poll_knowledge)
+
+    def start_knowledge_review(self, point):
+        if self.review_busy or self.closed or not self.audit_knowledge:
+            return
+        self.review_busy = True
+        marker = self.knowledge.marker()
+
+        def work():
+            try:
+                answer = self.audit_knowledge(point)
+                self.knowledge.finish_review(point, answer, marker)
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
+            finally:
+                self.events.put(("knowledge-review-done", None))
+
+        self.review_pool.submit(work)
+
+    def announce_knowledge(self):
+        # 版本提示与草稿窗口分离，保持当前聊天焦点和正在查看的草稿。
+        if self.knowledge_toast and self.knowledge_toast.winfo_exists():
+            self.knowledge_toast.destroy()
+        toast = tk.Toplevel(self.root)
+        self.knowledge_toast = toast
+        toast.withdraw()
+        toast.overrideredirect(True)
+        toast.attributes("-topmost", True)
+        tk.Label(toast, text="玩家包已变更，正在复查知识库", bg=COLORS["accent"], fg=COLORS["paper"],
+                 font=("Microsoft YaHei UI", 10), padx=14, pady=9).pack()
+        toast.update_idletasks()
+        from desktop_alpha import _ancestor, _get_style, _set_style
+        hwnd = _ancestor(toast.winfo_id(), 2)
+        _set_style(hwnd, -20, _get_style(hwnd, -20) | 0x08000000)
+        x = max(4, self.root.winfo_x() - toast.winfo_reqwidth() - 12)
+        toast.geometry(f"+{x}+{max(4, self.root.winfo_y())}")
+        toast.deiconify()
+        toast.after(4200, toast.destroy)
 
     def base_ball(self):
         self.paint_orb(self.ball_mode, self.ball_diameter)
 
     def paint_orb(self, state, size):
         dot = TINTS[state][0] if state in TINTS else (
-            "#efba7e" if self.unread_updates else "#a9d8b9" if self.groups else None)
+            "#efba7e" if self.unread_updates or self.capture_paused or self.knowledge_unread else "#a9d8b9" if self.groups else None)
         key = state, size, dot
         if key == self.presented_orb:
             return
@@ -317,7 +413,9 @@ class FloatingBall:
             return
         key = title_key(group.name)
         if key in self.groups or key in self.resume_groups:
-            self.groups.pop(key, None)
+            removed = self.groups.pop(key, None)
+            if removed:
+                self.capture_pool.submit(self.probe.screen.drop_capture, removed[0].hwnd)
             self.resume_groups.pop(key, None)
             self.capture_paused.discard(key)
             self.alerts = deque((item for item in self.alerts if item.group_key != key), maxlen=30)
@@ -367,8 +465,7 @@ class FloatingBall:
             restored = []
             for name in names:
                 try:
-                    matches = self.probe.screen._candidates((name,))
-                    group = self.probe.inspect_window(matches[0][0]) if len(matches) == 1 else None
+                    group = self.probe.find_group(name)
                     if group and title_key(group.name) == title_key(name):
                         restored.append(group)
                 except (RuntimeError, OSError, ValueError):
@@ -386,12 +483,13 @@ class FloatingBall:
 
             def work():
                 rows = []
+                self.probe.screen.keep_captures({group.hwnd for _, (group, _) in bindings})
                 for key, (group, timeline) in bindings:
                     try:
-                        messages, latest = self.probe.read(group)
-                        rows.append((key, timeline, messages, latest, ""))
+                        current, messages, latest = self.probe.read_bound(group)
+                        rows.append((key, timeline, current, messages, latest, ""))
                     except (RuntimeError, OSError, ValueError) as error:
-                        rows.append((key, timeline, [], False, str(error)))
+                        rows.append((key, timeline, group, [], False, str(error)))
                 self.events.put(("capture", rows))
 
             self.capture_pool.submit(work)
@@ -402,10 +500,14 @@ class FloatingBall:
         waiting = None
         read = 0
         browsing = 0
-        for key, timeline, messages, latest, error in results:
+        for key, timeline, group, messages, latest, error in results:
             current = self.groups.get(key)
             if not current or current[1] is not timeline:
                 continue
+            if group != current[0]:
+                # 确认同群换了句柄时保留时间线、已见消息与同一玩家的续答状态。
+                self.groups[key] = (group, timeline)
+                self.record("capture_rebound")
             if error:
                 waiting = error
                 if key not in self.capture_paused:
@@ -430,7 +532,7 @@ class FloatingBall:
                 self.record("captured_feedback", case=job.case.id, revision=job.revision,
                             same_sender=job.followup, ocr_review=bool(job.lines[-1].get("ocrUncertain")))
                 # 同一草稿有多条待处理补充时只送最新版本，排队位置保持不变。
-                self.pending[key, job.case.id] = (timeline, current[0].name, job)
+                self.pending[key, job.case.id] = (timeline, group.name, job)
                 if len(self.pending) > 50:
                     self.pending.popitem(last=False)
         if browsing and browsing == read and not waiting:
@@ -598,6 +700,19 @@ class FloatingBall:
                     self.finish_chat(*content)
                 elif kind == "archive-flush":
                     self.archive_busy = False
+                elif kind == "knowledge-status":
+                    self.knowledge_notice = content.headline
+                    self.knowledge_unread |= content.changed
+                    self.set_status(self.status)
+                    self.record("knowledge_release_changed" if content.changed else "knowledge_checked")
+                    if content.changed:
+                        self.announce_knowledge()
+                    if content.pending:
+                        self.start_knowledge_review(content.pending)
+                elif kind == "knowledge-done":
+                    self.knowledge_busy = False
+                elif kind == "knowledge-review-done":
+                    self.review_busy = False
                 else:
                     self.generating = False
                     self.finish_draft(*content)
@@ -608,6 +723,9 @@ class FloatingBall:
             self.root.after(125, self.drain)
 
     def show_panel(self, entrance=False, recent=False):
+        if not entrance and self.knowledge_unread:
+            self.knowledge_unread = False
+            self.base_ball()
         if self.panel:
             self.panel.destroy()
         panel = self.panel = tk.Toplevel(self.root)
@@ -649,12 +767,12 @@ class FloatingBall:
             self.view.render()
         elif self.groups:
             label("客服提示", "accent", 13, True)
-            self.status_text = label(self.status, "muted", 9)
+            self.status_text = label(self.status_line(), "muted", 9)
             for group, _ in list(self.groups.values())[:6]:
                 label(group.name[:90], "muted")
         else:
             label("客服提示", "accent", 13, True)
-            self.status_text = label(self.status, "muted", 9)
+            self.status_text = label(self.status_line(), "muted", 9)
         panel.update_idletasks()
         x = self.root.winfo_x() - panel.winfo_reqwidth() - 9
         if x < 0:
@@ -739,8 +857,8 @@ class FloatingBall:
 
     def archive_answer(self, case, revision, group, result, captures, kind="草稿"):
         mode = result.get("modelMode") or os.environ.get("VOM_SUPPORT_HARNESS", "api")
-        writer = {"codex": "Codex（登录）", "api": "API Agent", "mcp": "MCP Agent"}.get(mode, "客服助手")
-        release = (result.get("reproduction") or {}).get("playerRelease") or ""
+        writer = {"codex": "Codex（登录）", "api": "API Agent", "mcp": "MCP Agent", "knowledge": "知识库"}.get(mode, "客服助手")
+        release = (result.get("reproduction") or {}).get("playerRelease") or (result.get("version", "") if result.get("knowledgeHit") else "")
         context = result.get("context") or {}
         version = release or ("玩家版本待核 · 本机 " + context["playerRelease"] if context.get("playerRelease") else "玩家版本待核")
         question = result.get("question", "")
@@ -907,6 +1025,8 @@ class FloatingBall:
                 if path is not None and state.get("ready") and state.get("root", "").casefold() != previous.casefold():
                     # 原群继续监听；旧项目草稿留在归档，不把它的续答带到新项目。
                     self.project_generation += 1
+                    if self.knowledge:
+                        self.knowledge.invalidate()
                     for _, timeline in self.groups.values():
                         timeline.open_cases.clear()
                         timeline.shared_questions.clear()
@@ -934,6 +1054,7 @@ class FloatingBall:
 
     def stop_all(self):
         self.groups.clear()
+        self.capture_pool.submit(self.probe.screen.keep_captures, set())
         self.resume_groups.clear()
         self.save_bindings()
         self.capture_paused.clear()
@@ -954,6 +1075,8 @@ class FloatingBall:
         self.reply_pool.shutdown(wait=False, cancel_futures=True)
         self.chat_pool.shutdown(wait=False, cancel_futures=True)
         self.connection_pool.shutdown(wait=False, cancel_futures=True)
+        self.knowledge_pool.shutdown(wait=False, cancel_futures=True)
+        self.review_pool.shutdown(wait=False, cancel_futures=True)
         self.archive_pool.shutdown(wait=False, cancel_futures=False)
         self.halo.close()
         self.ball_alpha.surface.close()
@@ -994,10 +1117,12 @@ def main():
         pass
     root = tk.Tk()
     endpoint = f"http://127.0.0.1:{args.port}"
-    ball = FloatingBall(root, probe, lambda name, update, previous: request_draft(endpoint, token, name, update, previous),
+    knowledge = PlayerKnowledge(runtime_path())
+    ball = FloatingBall(root, probe, lambda name, update, previous: request_draft(endpoint, token, name, update, previous, knowledge),
                         lambda job: post(endpoint, token, "/desktop/reproduce/status", {"jobId": job}, timeout=3),
                         lambda context, history, question: ask_draft(endpoint, token, context, history, question),
-                        lambda path: post(endpoint, token, "/desktop/project", {"root": path}, timeout=6))
+                        lambda path: post(endpoint, token, "/desktop/project", {"root": path}, timeout=6),
+                        knowledge, lambda point: review_knowledge(endpoint, token, point))
     root.protocol("WM_DELETE_WINDOW", ball.close)
     watch_activation(root, ball)
     resume = os.environ.pop("VOM_FLOAT_RESUME_GROUP", "")

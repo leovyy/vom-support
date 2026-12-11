@@ -202,7 +202,7 @@ expanded:
     File "${CRT}\vcruntime140_1.dll"
     IfErrors stage_error
     DetailPrint "正在检查桌面、截图识别和 Excel 运行组件…"
-    nsExec::ExecToStack /TIMEOUT=45000 '"$Staging\ui\python\python.exe" -E -s -B -c "import tkinter, cv2, onnxruntime, openpyxl; from PIL import ImageTk"'
+    nsExec::ExecToStack /TIMEOUT=45000 '"$Staging\ui\python\python.exe" -E -s -B -c "import tkinter, cv2, onnxruntime, openpyxl, wgcapture; from PIL import ImageTk"'
     Pop $0
     Pop $1
     ${If} $0 != 0

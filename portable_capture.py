@@ -2,8 +2,10 @@
 
 import ctypes as c
 from ctypes import wintypes as w
+from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
+from time import monotonic
 
 import numpy as np
 from PIL import Image
@@ -20,12 +22,19 @@ class ChatScreen:
     def __init__(self, title):
         self.title = title
         self.u, self.gdi, self.kernel = (c.WinDLL(name, use_last_error=True) for name in ("user32", "gdi32", "kernel32"))
+        self.dwm = c.WinDLL("dwmapi")
+        self.sessions = OrderedDict()
+        self.capture_retry = 0.0
         bind(self.u, "GetWindowTextW", c.c_int, w.HWND, w.LPWSTR, c.c_int)
         bind(self.u, "GetWindowThreadProcessId", w.DWORD, w.HWND, c.POINTER(w.DWORD))
         for name in ("IsWindowVisible", "IsIconic", "IsHungAppWindow"):
             bind(self.u, name, w.BOOL, w.HWND)
         bind(self.u, "GetDpiForWindow", w.UINT, w.HWND)
         bind(self.u, "GetClientRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
+        bind(self.u, "GetWindowRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
+        bind(self.u, "ClientToScreen", w.BOOL, w.HWND, c.POINTER(w.POINT))
+        bind(self.u, "GetWindow", w.HWND, w.HWND, w.UINT)
+        bind(self.dwm, "DwmGetWindowAttribute", c.c_long, w.HWND, w.DWORD, c.c_void_p, w.DWORD)
         bind(self.u, "PrintWindow", w.BOOL, w.HWND, w.HDC, w.UINT)
         bind(self.u, "GetDC", w.HDC, w.HWND)
         bind(self.u, "ReleaseDC", c.c_int, w.HWND, w.HDC)
@@ -41,6 +50,9 @@ class ChatScreen:
     def _identity(self, hwnd, titles):
         caption = c.create_unicode_buffer(512)
         if not self.u.IsWindowVisible(hwnd) or not self.u.GetWindowTextW(hwnd, caption, len(caption)) or caption.value not in titles:
+            return None
+        # 主窗口搜索浮窗也可能叫“微信”，查找原群时排除这个附属窗口。
+        if caption.value in ("微信", "WeChat", "Weixin") and self.u.GetWindow(hwnd, 4):
             return None
         pid = w.DWORD()
         self.u.GetWindowThreadProcessId(hwnd, c.byref(pid))
@@ -72,6 +84,67 @@ class ChatScreen:
         enum(collect, 0)
         return matches
 
+    def eligible(self, hwnd):
+        cloaked = w.DWORD()
+        self.dwm.DwmGetWindowAttribute(hwnd, 14, c.byref(cloaked), c.sizeof(cloaked))
+        return self.u.IsWindowVisible(hwnd) and not self.u.IsIconic(hwnd) and not cloaked.value
+
+    def drop_capture(self, hwnd):
+        session = self.sessions.pop(hwnd, None)
+        if session:
+            session.close()
+
+    def keep_captures(self, handles):
+        for hwnd in tuple(self.sessions):
+            if hwnd not in handles:
+                self.drop_capture(hwnd)
+
+    def capture(self, hwnd, width, height, retain=True):
+        if not self.eligible(hwnd):
+            self.drop_capture(hwnd)
+            raise RuntimeError("群窗口已最小化或隐藏 · 保留绑定，窗口恢复后自动读取")
+        if self.u.IsHungAppWindow(hwnd):
+            self.drop_capture(hwnd)
+            raise RuntimeError("微信窗口暂未响应 · 保留绑定，响应恢复后自动读取")
+        # 图形捕获读取已绑定窗口本身。其它窗口挡住微信时，桌面上的遮挡像素不会进入 OCR。
+        wgc = graphics_capture()
+        opening = hwnd not in self.sessions
+        if wgc is not None and (hwnd in self.sessions or monotonic() >= self.capture_retry):
+            try:
+                if opening:
+                    if len(self.sessions) >= 6:
+                        self.drop_capture(next(iter(self.sessions)))
+                    self.sessions[hwnd] = wgc.Capturer(hwnd, cursor=False, border=True)
+                self.sessions.move_to_end(hwnd)
+                pixels = self.sessions[hwnd].grab(timeout=1 if opening else .3, format="rgb")
+                return usable_frame(self.client_image(hwnd, Image.fromarray(pixels), width, height))
+            except (wgc.WGCaptureError, OSError, RuntimeError):
+                self.drop_capture(hwnd)
+                # 不在每次轮询重复启动一个系统暂不可用的会话，旧 Windows 仍有 GDI 截图路径。
+                self.capture_retry = monotonic() + 8
+            finally:
+                # 拖拽预览和恢复候选只取一帧，确认绑定后才维持捕获会话。
+                if opening and not retain:
+                    self.drop_capture(hwnd)
+        return usable_frame(self._snapshot(hwnd, width, height))
+
+    def client_image(self, hwnd, image, width, height):
+        origin = w.POINT()
+        if self.u.ClientToScreen(hwnd, c.byref(origin)):
+            bounds = w.RECT()
+            # WGC 返回整个窗口。按 DWM 可见边框和客户区坐标裁切，以保持原有气泡坐标。
+            for extended in (True, False):
+                success = (self.dwm.DwmGetWindowAttribute(hwnd, 9, c.byref(bounds), c.sizeof(bounds)) == 0
+                           if extended else self.u.GetWindowRect(hwnd, c.byref(bounds)))
+                if not success or (bounds.right - bounds.left, bounds.bottom - bounds.top) != image.size:
+                    continue
+                x, y = origin.x - bounds.left, origin.y - bounds.top
+                if 0 <= x <= image.width - width and 0 <= y <= image.height - height:
+                    return image.crop((x, y, x + width, y + height))
+        if image.size == (width, height):
+            return image
+        raise RuntimeError("正在等微信窗口画面尺寸更新")
+
     def _snapshot(self, hwnd, width, height):
         import struct
 
@@ -97,6 +170,22 @@ class ChatScreen:
                 self.gdi.DeleteDC(ctx)
             if screen:
                 self.u.ReleaseDC(None, screen)
+
+
+@lru_cache(maxsize=1)
+def graphics_capture():
+    try:
+        import wgcapture
+        return wgcapture if wgcapture.is_supported() else None
+    except (ImportError, OSError):
+        return None
+
+
+def usable_frame(image):
+    # 黑屏或纯色回执不代表群里没有消息，保留原时间线并等待可读画面。
+    if all(maximum - minimum < 8 for minimum, maximum in image.getextrema()):
+        raise RuntimeError("微信暂未提供可读画面 · 保留绑定，画面恢复后自动读取")
+    return image
 
 
 def geometry(image):

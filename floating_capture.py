@@ -128,6 +128,10 @@ class Group:
     name: str
 
 
+class GroupWindowChanged(RuntimeError):
+    """原窗口句柄或当前显示的群已改变，可重新确认同一个群。"""
+
+
 @dataclass(frozen=True)
 class Message:
     text: str
@@ -300,16 +304,17 @@ class Timeline:
 
 class WindowProbe:
     def __init__(self, peer):
+        from portable_capture import ChatScreen, geometry
+
         self.recognize, _ = make_transport(peer, "悬浮球只读探针")
         if peer is not None and (Path(peer) / "wx_windows.py").is_file():
-            from wx_windows import ChatScreen
-            from wx_main import _geometry
-            from wx_vision import _recognize
+            from wx_main import _geometry as geometry
+            from wx_vision import _recognize as recognize_lines
         else:
-            from portable_capture import ChatScreen, geometry as _geometry, recognize_lines as _recognize
+            from portable_capture import recognize_lines
         self.screen = ChatScreen("悬浮球只读探针")
-        self.geometry = _geometry
-        self.recognize_lines = _recognize
+        self.geometry = geometry
+        self.recognize_lines = recognize_lines
         self.user = self.screen.u
         self.user.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
         self.user.GetAncestor.restype = wintypes.HWND
@@ -368,22 +373,27 @@ class WindowProbe:
         pid = self.screen._identity(root, (caption,)) if caption else None
         if not pid:
             return None
-        _, name = self.frame(root, pid, caption)
+        _, name = self.frame(root, pid, caption, retain=False)
         if not name:
             raise RuntimeError("没有辨认到群名和成员数。请把球拖到打开的微信群聊天区。")
         return Group(root, pid, caption, name)
 
-    def frame(self, hwnd, pid, caption):
-        if self.screen._identity(hwnd, (caption,)) != pid or self.user.IsIconic(hwnd):
-            raise RuntimeError("等待原微信群窗口恢复")
+    def frame(self, hwnd, pid, caption, retain=True):
+        if self.screen._identity(hwnd, (caption,)) != pid:
+            self.screen.drop_capture(hwnd)
+            raise GroupWindowChanged("原群窗口已关闭或隐藏 · 保留群绑定，重新打开后自动读取")
+        if not self.screen.eligible(hwnd):
+            self.screen.drop_capture(hwnd)
+            raise RuntimeError("群窗口已最小化或隐藏 · 保留绑定，窗口恢复后自动读取")
         box = wintypes.RECT()
         self.user.GetClientRect(hwnd, ctypes.byref(box))
         if not (385 <= box.right <= 3840 and 240 <= box.bottom <= 2500):
             raise RuntimeError("微信聊天窗口尺寸太小或暂不可读")
         # 只复制目标窗口客户区，不发送按键，不修改聊天输入框。
-        image = self.screen._snapshot(hwnd, box.right, box.bottom)
-        if self.screen._identity(hwnd, (caption,)) != pid:
-            raise RuntimeError("当前窗口已切换")
+        image = self.screen.capture(hwnd, box.right, box.bottom, retain=retain)
+        if self.screen._identity(hwnd, (caption,)) != pid or not self.screen.eligible(hwnd):
+            self.screen.drop_capture(hwnd)
+            raise GroupWindowChanged("群窗口状态已变化 · 等待确认原群")
         dpi = self.user.GetDpiForWindow(hwnd) or 96
         if dpi != 96:
             image = image.resize((round(box.right * 96 / dpi), round(box.bottom * 96 / dpi)))
@@ -406,7 +416,37 @@ class WindowProbe:
         else:
             name = ""
         self.frames[hwnd] = (stamp, name)
+        if len(self.frames) > 32:
+            self.frames.pop(next(iter(self.frames)))
         return image, name
+
+    def find_group(self, name, skip=None):
+        # 先重新绑定唯一的独立群窗口，其次在已打开的微信主窗用群名与成员数确认。
+        for titles in ((name,), MAIN_TITLES):
+            candidates = [(hwnd, pid) for hwnd, pid in self.screen._candidates(titles)
+                          if (hwnd, pid) != skip and self.screen.eligible(hwnd)]
+            matches = []
+            for hwnd, _ in candidates:
+                try:
+                    group = self.inspect_window(hwnd)
+                except (RuntimeError, OSError, ValueError):
+                    continue
+                if group and title_key(group.name) == title_key(name):
+                    matches.append(group)
+            if matches:
+                return matches[0] if len(matches) == 1 else None
+        return None
+
+    def read_bound(self, group):
+        try:
+            messages, latest = self.read(group)
+        except GroupWindowChanged:
+            replacement = self.find_group(group.name, skip=(group.hwnd, group.pid))
+            if replacement is None:
+                raise
+            group = replacement
+            messages, latest = self.read(group)
+        return group, messages, latest
 
     def read_header(self, header):
         # 在线人数变化会刷新标题。优先复用正文的中文模型，避免群仍在原窗口时因人数误读而中断采集。
@@ -423,8 +463,10 @@ class WindowProbe:
 
     def read(self, group):
         image, name = self.frame(group.hwnd, group.pid, group.caption)
+        if not name:
+            raise RuntimeError("暂未辨认到群标题 · 等待微信画面恢复")
         if title_key(name) != title_key(group.name):
-            raise RuntimeError("当前显示的是另一会话，等原群重新打开后继续")
+            raise GroupWindowChanged("当前显示的是另一会话 · 保留群绑定，原群打开后自动读取")
         stamp = hashlib.sha256(image.crop((0, 84, image.width, image.height - 68)).tobytes()).digest()
         previous = self.body_frames.get(group.hwnd)
         if previous and previous[0] == stamp:

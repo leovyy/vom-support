@@ -102,13 +102,14 @@ def incoming_regions(image, details=False):
 
 
 def make_transport(peer, title):
+    from portable_capture import ChatScreen
+
     if peer is not None and (Path(peer) / "wx_windows.py").is_file():
         sys.path.insert(0, str(peer))
-        from wx_windows import ChatScreen
         from wx_vision import _recognize as recognize_lines
     else:
         # 公开版带自己的截图和离线 OCR，不依赖内部客服项目。
-        from portable_capture import ChatScreen, recognize_lines
+        from portable_capture import recognize_lines
 
     def recognize(image):
         gray = image.convert("L")
@@ -126,8 +127,9 @@ def make_transport(peer, title):
             if len(pairs) != 1:
                 raise RuntimeError("等待唯一的目标个人微信群窗口")
             hwnd, pid = pairs[0]
-            if screen.u.IsIconic(hwnd) or screen.u.IsHungAppWindow(hwnd):
-                raise RuntimeError("等待群聊窗口还原")
+            if not screen.eligible(hwnd) or screen.u.IsHungAppWindow(hwnd):
+                screen.drop_capture(hwnd)
+                raise RuntimeError("等待群聊窗口画面恢复")
             box = wintypes.RECT()
             screen.u.GetClientRect(hwnd, ctypes.byref(box))
             if not (390 <= box.right <= 4000 and 240 <= box.bottom <= 3000):
@@ -135,8 +137,7 @@ def make_transport(peer, title):
             scale = screen.u.GetDpiForWindow(hwnd) / 96
             if not .95 <= scale <= 3:
                 raise RuntimeError("群聊窗口缩放不可识别")
-            # 直接复用 PrintWindow 截图函数。绕过会点击、滚动、切窗或发送的观察循环。
-            frame = screen._snapshot(hwnd, box.right, box.bottom)
+            frame = screen.capture(hwnd, box.right, box.bottom)
             if screen._identity(hwnd, (title,)) != pid:
                 raise RuntimeError("截图期间目标窗口改变")
             if scale != 1:

@@ -54,7 +54,8 @@ class SupportAgent extends Agent {
       ({ name, label, description, parameters, execute });
     super({
       initialState: {
-        systemPrompt: [rules, style, deskRules].join("\n"),
+        systemPrompt: [rules, style, deskRules, question.knowledgeReview ?
+          "这是版本更新后的独立知识复查。重新检索实现和配置，按版本证据作答。" : ""].join("\n"),
         model,
         thinkingLevel: thinkingLevel(model),
         tools: [

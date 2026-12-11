@@ -281,8 +281,10 @@ def run_harness(question, endpoint, token, runtime):
             if not codex:
                 return {**fallback, "note": "未找到 Codex CLI。"}
             codex_environment(env, name, runtime)
+            # 版本变动的复查必须重新定位实现和配置，有对应玩家包实测时运行后再判断。
+            prompt = PROMPT + ("这是版本更新后的独立知识复查。重新检索实现和配置，按版本证据作答。" if question.get("knowledgeReview") else "")
             command = codex_command(codex, env.get("VOM_CODEX_MODEL"), directory,
-                                    [tool["name"] for tool in TOOLS]) + [PROMPT]
+                                    [tool["name"] for tool in TOOLS]) + [prompt]
         try:
             # API Agent 可配置更长的推理窗口，用同样的回环工具完成查证，不启动 Codex CLI。
             try:
