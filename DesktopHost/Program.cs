@@ -29,13 +29,12 @@ internal static partial class Program
     private static async Task Run()
     {
         var appRoot = AppContext.BaseDirectory;
-        var nestedProject = FindWorkspace();
-        var project = Environment.GetEnvironmentVariable("VOM_PROJECT_ROOT") ?? nestedProject;
+        var project = FindWorkspace();
         var profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VoMSupport");
         var projectSettings = Path.Combine(profile, "project-settings.json");
-        var existingRuntime = nestedProject is null ? null : Path.Combine(nestedProject, ".build", "vom-support", "floating");
+        var existingRuntime = project is null ? null : Path.Combine(project, ".build", "vom-support", "floating");
         // 有旧档时继续使用已被项目忽略的开发运行目录；新安装统一写入 Windows 本机目录。
-        var runtime = HasRuntime(profile) || existingRuntime is null || !HasRuntime(existingRuntime) ? profile : existingRuntime;
+        var runtime = existingRuntime is not null && HasRuntime(existingRuntime) ? existingRuntime : profile;
         Directory.CreateDirectory(Path.Combine(runtime, "客服归档", "聊天截图"));
         Directory.CreateDirectory(Path.Combine(runtime, "jobs"));
         var portable = Path.Combine(appRoot, "backend", "VoMSupport.exe");
@@ -173,6 +172,10 @@ internal static partial class Program
 
     private static string? FindWorkspace()
     {
+        // 沿用旧版的环境变量规则，找回解压目录在工作区之外时使用过的运行档案。
+        var selected = Environment.GetEnvironmentVariable("VOM_PROJECT_ROOT");
+        if (!string.IsNullOrWhiteSpace(selected) && Directory.Exists(Path.Combine(selected, "PoooMu_Server")))
+            return Path.GetFullPath(selected);
         for (var current = new DirectoryInfo(AppContext.BaseDirectory); current is not null; current = current.Parent)
             if (Directory.Exists(Path.Combine(current.FullName, "PoooMu_C", "Client.Main")) &&
                 Directory.Exists(Path.Combine(current.FullName, "PoooMu_Server", "src", "GameLogic")))
