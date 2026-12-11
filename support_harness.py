@@ -193,6 +193,56 @@ def configure_codex_network(env, runtime):
     env["NO_PROXY"] = ",".join(dict.fromkeys([*existing, "127.0.0.1", "localhost", "::1"]))
 
 
+def agent_worker(runtime, env):
+    worker = Path(env.get("VOM_AGENT_WORKER") or runtime / "harness/pi/dist/support-agent.mjs")
+    return env.get("VOM_AGENT_NODE") or shutil.which("node"), worker
+
+
+def codex_executable():
+    # 从桌面快捷方式打开时，Codex Desktop 的 CLI 可能不在当前用户 PATH。
+    executable = shutil.which("codex.exe") or shutil.which("codex")
+    if executable:
+        return executable
+    local = os.environ.get("LOCALAPPDATA")
+    candidates = list((Path(local) / "OpenAI/Codex/bin").glob("*/codex.exe")) if local else []
+    return str(max(candidates, key=lambda path: path.stat().st_mtime)) if candidates else None
+
+
+def codex_environment(env, mode, runtime):
+    for name in ("VOM_AGENT_API_KEY", "DEEPSEEK_API_KEY"):
+        env.pop(name, None)
+    if mode == "codex":
+        # 诊断和实际草稿均使用 Codex 的登录会话，不读取或导出登录令牌。
+        for name in ("OPENAI_API_KEY", "CODEX_API_KEY"):
+            env.pop(name, None)
+    configure_codex_network(env, runtime)
+    return env
+
+
+def codex_command(executable, model, directory=None, tool_names=()):
+    command = [executable, "-a", "never", "exec", "--ignore-user-config", "--skip-git-repo-check",
+               "--ephemeral", "-s", "read-only", "-c", 'approval_policy="never"',
+               "-c", "project_doc_max_bytes=0", "-c", "features.apps=false"]
+    if model:
+        command += ["--model", model]
+    if directory is None:
+        return command
+    packaged = os.environ.get("VOM_MCP_EXECUTABLE")
+    bridge = packaged or str(Path(sys.executable).with_name("python.exe"))
+    bridge_args = ["--serve", str(directory)]
+    if not packaged:
+        bridge_args = ["-B", str(Path(__file__).resolve()), *bridge_args]
+    # 仅为本次 Codex 子进程注册本地 MCP 工具，测试和正式草稿共用这一入口。
+    config = "mcp_servers.vom_support."
+    command += ["-c", config + "command=" + json.dumps(bridge),
+                "-c", config + "args=" + json.dumps(bridge_args),
+                "-c", config + 'env_vars=["VOM_MCP_ORIGIN","VOM_MCP_KEY"]',
+                "-c", config + "enabled_tools=" + json.dumps(list(tool_names))]
+    for tool in tool_names:
+        command += ["-c", config + f'tools.{tool}.approval_mode="approve"']
+    return command
+
+
 def run_harness(question, endpoint, token, runtime):
     name = os.environ.get("VOM_SUPPORT_HARNESS", "api")
     check = question.get("automaticCheck")
@@ -214,49 +264,25 @@ def run_harness(question, endpoint, token, runtime):
         return fallback
     jobs = runtime / "jobs"
     jobs.mkdir(parents=True, exist_ok=True)
-    packaged_mcp = os.environ.get("VOM_MCP_EXECUTABLE")
-    bridge_executable = packaged_mcp or str(Path(sys.executable).with_name("python.exe"))
     with tempfile.TemporaryDirectory(prefix="draft-", dir=jobs) as job_dir:
         directory = Path(job_dir).resolve()
         if directory.parent != jobs.resolve():
             raise ValueError("草稿目录不在本机客服运行目录内")
         put_json(directory / "question.json", question)
-        bridge_args = ["--serve", str(directory)]
-        if not packaged_mcp:
-            bridge_args = ["-B", str(Path(__file__).resolve()), *bridge_args]
         env = {**os.environ, "VOM_MCP_ORIGIN": endpoint, "VOM_MCP_KEY": token}
         if name == "api":
-            worker = Path(os.environ.get("VOM_AGENT_WORKER") or runtime / "harness/pi/dist/support-agent.mjs")
-            node = os.environ.get("VOM_AGENT_NODE") or shutil.which("node")
-            if not worker.is_file() or not node or not os.environ.get("VOM_AGENT_MODEL"):
+            node, worker = agent_worker(runtime, env)
+            if not worker.is_file() or not node or not env.get("VOM_AGENT_MODEL"):
                 return {**fallback, "note": "请配置内嵌 Pi Agent 的模型 API 和模型 ID。"}
             # API 模式运行应用自带的 Agent worker，worker 直接引用 Pi 库。
             command = [node, str(worker), str(directory / "question.json")]
         else:
-            codex = shutil.which("codex")
+            codex = codex_executable()
             if not codex:
                 return {**fallback, "note": "未找到 Codex CLI。"}
-            env.pop("VOM_AGENT_API_KEY", None)
-            env.pop("DEEPSEEK_API_KEY", None)
-            if name == "codex":
-                # 复用 Codex 自己的登录会话，禁止环境中的平台 API Key 覆盖该模式。
-                env.pop("OPENAI_API_KEY", None)
-                env.pop("CODEX_API_KEY", None)
-            configure_codex_network(env, runtime)
-            # 单次 CLI 覆盖仅声明本轮本地工具，不修改用户的 MCP 设置。
-            config = "mcp_servers.vom_support."
-            command = [codex, "-a", "never", "exec", "--ignore-user-config", "--skip-git-repo-check",
-                       "--ephemeral", "-s", "read-only", "-c", "approval_policy=\"never\"",
-                       "-c", "project_doc_max_bytes=0", "-c", "features.apps=false",
-                       "-c", config + "command=" + json.dumps(bridge_executable),
-                       "-c", config + "args=" + json.dumps(bridge_args),
-                       "-c", config + 'env_vars=["VOM_MCP_ORIGIN","VOM_MCP_KEY"]']
-            # 无人值守只许可本次会话的本地客服工具。回填只生成草稿。
-            tool_names = [tool["name"] for tool in TOOLS]
-            command += ["-c", config + "enabled_tools=" + json.dumps(tool_names)]
-            for tool_name in tool_names:
-                command += ["-c", config + f'tools.{tool_name}.approval_mode="approve"']
-            command.append(PROMPT)
+            codex_environment(env, name, runtime)
+            command = codex_command(codex, env.get("VOM_CODEX_MODEL"), directory,
+                                    [tool["name"] for tool in TOOLS]) + [PROMPT]
         try:
             # API Agent 可配置更长的推理窗口，用同样的回环工具完成查证，不启动 Codex CLI。
             try:

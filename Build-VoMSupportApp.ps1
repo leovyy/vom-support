@@ -59,7 +59,7 @@ foreach ($name in 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcrunti
 }
 # 安装包和应用内更新共用唤回悬浮球的桌面模块。
 $uiSource = @('desktop_activation.py','desktop_alpha.py','floating_capture.py','floating_motion.py','floating_support.py',
-    'model_settings.py','ocr_probe.py','portable_capture.py','support_archive.py','support_dock.py',
+    'model_connection.py','model_settings.py','model_settings_panel.py','ocr_probe.py','portable_capture.py','support_archive.py','support_dock.py',
     'support_harness.py','support_panel.py','support_visual.py','support_workbook.py')
 foreach ($source in $uiSource) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $source) -Destination $ui }
 foreach ($variant in 'jade', 'amber') {

@@ -24,6 +24,7 @@ from desktop_activation import watch_activation
 from desktop_alpha import FloatingAlpha
 from floating_motion import animate, animations_enabled, ease_out, keyed_sprite
 from model_settings import apply_settings, read_settings, runtime_path
+from model_settings_panel import ModelSettingsPanel
 from support_archive import AnswerRecord, SupportArchive
 from support_panel import DraftPanel
 from support_harness import post, run_harness
@@ -79,6 +80,9 @@ class FloatingBall:
         self.archive = SupportArchive(runtime_path() / "客服归档")
         self.archive_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="support-archive")
         self.chat_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="support-chat")
+        # 模型检查独立执行，不占用草稿、内部追问与截图线程。
+        self.connection_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-connection")
+        self.model_verification = {}
         self.archive_busy = False
         self.groups = {}
         self.binding_file = runtime_path() / "group-bindings.json"
@@ -864,44 +868,8 @@ class FloatingBall:
         body.pack(fill="both")
         if self.project:
             self.project_settings(dialog, body)
-        try:
-            mode, url, model, key = read_settings()
-        except (OSError, ValueError, KeyError):
-            mode, url, model, key = "api", "https://api.deepseek.com", "", ""
-        modes = {"内嵌 Agent · 模型 API": "api", "Codex 登录账号": "codex",
-                 "外部 Agent · MCP 回填": "mcp", "仅提示 · 人工处理": "none"}
-        selected = tk.StringVar(value=next((title for title, code in modes.items() if code == mode), next(iter(modes))))
-        ttk.Label(body, text="模型模式").pack(anchor="w", pady=(0, 4))
-        selector = ttk.Combobox(body, state="readonly", values=list(modes), textvariable=selected, width=39)
-        selector.pack(fill="x")
-        entries = []
-        for caption, value, concealed in (("API 地址", url, ""), ("模型 ID", model, ""), ("API 密钥", key, "•")):
-            label = ttk.Label(body, text=caption)
-            label.pack(anchor="w", pady=(9, 3))
-            entry = ttk.Entry(body, width=45, show=concealed)
-            entry.insert(0, value)
-            entry.pack(fill="x")
-            entries.append(entry)
-        feedback = tk.Label(body, text="", justify="left", wraplength=300, fg="#813b27")
-        feedback.pack(anchor="w", pady=(8, 0))
-
-        def refresh_fields(_event=None):
-            state = "normal" if modes[selected.get()] == "api" else "disabled"
-            for entry in entries:
-                entry.configure(state=state)
-
-        def save():
-            try:
-                apply_settings((modes[selected.get()], *(entry.get().strip() for entry in entries)), persist=True)
-            except (OSError, ValueError) as error:
-                feedback.configure(text=str(error))
-            else:
-                self.set_status("模型设置已保存，下一条反馈使用新设置。")
-                dialog.destroy()
-
-        selector.bind("<<ComboboxSelected>>", refresh_fields)
-        refresh_fields()
-        ttk.Button(body, text="保存模型设置", command=save).pack(anchor="e", pady=(10, 0))
+        ModelSettingsPanel(dialog, body, self.connection_pool, self.set_status, self.model_verification,
+                           "模型设置已保存，下一条反馈使用新设置。")
 
     def project_settings(self, dialog, body):
         ttk.Label(body, text="项目根目录").pack(anchor="w", pady=(0, 5))
@@ -985,6 +953,7 @@ class FloatingBall:
         self.capture_pool.shutdown(wait=False, cancel_futures=True)
         self.reply_pool.shutdown(wait=False, cancel_futures=True)
         self.chat_pool.shutdown(wait=False, cancel_futures=True)
+        self.connection_pool.shutdown(wait=False, cancel_futures=True)
         self.archive_pool.shutdown(wait=False, cancel_futures=False)
         self.halo.close()
         self.ball_alpha.surface.close()

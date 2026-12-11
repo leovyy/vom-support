@@ -185,7 +185,26 @@ async function main() {
   }
 }
 
-await main().catch(error => {
+async function probeModel() {
+  const { model, models } = createSupportModel();
+  // 与客服草稿共用模型、认证和传输层。诊断只提交固定短句，不附带项目资料或工具。
+  const timeout = AbortSignal.timeout(24000);
+  const reply = await models.streamSimple(model, {
+    messages: [{ role: "user", content: "Reply with exactly: VOM_OK", timestamp: Date.now() }],
+  }, { maxTokens: 512, signal: timeout }).result();
+  const text = reply.content.filter(part => part.type === "text").map(part => part.text).join("");
+  if (reply.stopReason !== "error" && reply.stopReason !== "aborted" && text.includes("VOM_OK")) {
+    process.stdout.write(JSON.stringify({ ok: true }));
+    return;
+  }
+  const detail = reply.errorMessage ?? "";
+  const code = detail.match(/\b(?:400|401|402|403|404|429|5\d\d)\b/)?.[0];
+  process.stdout.write(JSON.stringify({ ok: false, code: timeout.aborted ? "timeout" : code ??
+    (reply.stopReason === "error" ? "provider" : "response") }));
+}
+
+const isProbe = process.argv[2] === "--probe-model";
+await (isProbe ? probeModel() : main()).catch(() => {
   // 不把模型响应、提示、认证信息和请求正文写入运行日志。
   process.stderr.write("客服 Agent 未完成任务。\n");
   process.exitCode = 1;
