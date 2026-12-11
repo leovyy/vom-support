@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="DesktopHost/**/*.cs" />
+    <!-- 沿用企微官方 C SDK 的 SKIT 封装，本项目只处理业务筛选与草稿。 -->
+    <PackageReference Include="SKIT.FlurlHttpClient.Wechat.Work" Version="3.17.0" />
+    <Content Update="knowledge/*.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Condition="'$(PublicVoMSupport)' != 'true'" />
+    <Content Update="knowledge/*.json" CopyToOutputDirectory="Never" CopyToPublishDirectory="Never" Condition="'$(PublicVoMSupport)' == 'true'" />
+    <Content Update="wwwroot/**/*" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

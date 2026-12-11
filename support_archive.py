@@ -1,0 +1,110 @@
+"""将客服问答和局部截图自动写入一个本机 Excel。"""
+
+from dataclasses import asdict, dataclass
+from io import BytesIO
+import json
+from pathlib import Path
+import re
+import sqlite3
+from uuid import uuid4
+
+from PIL import Image
+from support_workbook import LAYOUT_VERSION, write_workbook
+
+
+EVIDENCE_ID = re.compile(r"^[0-9a-f]{12}(?:-(?:desk|sent)-[0-9a-f]{8})?$")
+
+
+@dataclass(frozen=True)
+class AnswerRecord:
+    case: str
+    revision: int
+    group: str
+    people: str
+    question: str
+    answer: str
+    writer: str
+    version: str
+    kind: str
+    timestamp: float
+    evidence: str = ""
+
+
+class SupportArchive:
+    def __init__(self, root):
+        self.root = Path(root)
+        self.path = self.root / "魔之谷客服问答.xlsx"
+        self.preview = self.root / "魔之谷客服问答（新排版）.xlsx"
+        self.layout_marker = self.root / ".excel-layout"
+        self.shots = self.root / "聊天截图"
+        self.database = self.root / "qa.sqlite3"
+        try:
+            self.dirty = self.layout_marker.read_text(encoding="utf8").strip() != LAYOUT_VERSION
+        except OSError:
+            self.dirty = True
+
+    @property
+    def open_path(self):
+        return self.preview if self.dirty and self.preview.is_file() else self.path
+
+    def write(self, row, captures=()):
+        if not EVIDENCE_ID.fullmatch(row.case) or row.revision < 1:
+            raise ValueError("问答案例编号无效")
+        self.shots.mkdir(parents=True, exist_ok=True)
+        shot = self.save_capture(row, captures)
+        values = {**asdict(row), "evidence": shot}
+        with sqlite3.connect(self.database) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS answers (case_id TEXT, revision INTEGER, timestamp REAL, entry TEXT, PRIMARY KEY(case_id,revision))")
+            db.execute("INSERT OR REPLACE INTO answers VALUES(?,?,?,?)",
+                       (row.case, row.revision, row.timestamp, json.dumps(values, ensure_ascii=False)))
+        # Excel 被打开导致目标文件占用时，原始记录和截图已提交，稍后自动重试导出。
+        self.dirty = True
+
+    def save_capture(self, row, captures):
+        frames = []
+        for data in captures:
+            if not data:
+                continue
+            with Image.open(BytesIO(data)) as source:
+                frame = source.convert("RGB")
+                frame.thumbnail((620, 380), Image.Resampling.LANCZOS)
+                frames.append(frame)
+        if not frames:
+            return ""
+        image = Image.new("RGB", (max(frame.width for frame in frames),
+                         sum(frame.height for frame in frames) + (len(frames) - 1) * 8), "#f5f3eb")
+        top = 0
+        for frame in frames:
+            image.paste(frame, (0, top))
+            top += frame.height + 8
+        target = self.shots / f"{row.case}-v{row.revision:03d}.png"
+        image.save(target)
+        return target.relative_to(self.root).as_posix()
+
+    def flush(self):
+        has_records = self.database.is_file()
+        if not self.dirty and self.path.is_file() and (not has_records or self.path.stat().st_mtime_ns >= self.database.stat().st_mtime_ns):
+            return True
+        self.root.mkdir(parents=True, exist_ok=True)
+        rows = []
+        if has_records:
+            with sqlite3.connect(self.database) as db:
+                rows = [json.loads(row[0]) for row in db.execute("SELECT entry FROM answers ORDER BY timestamp DESC, revision DESC")]
+        temporary = self.root / (uuid4().hex + ".xlsx")
+        try:
+            write_workbook(temporary, rows, self.root)
+            try:
+                temporary.replace(self.path)
+            except PermissionError:
+                # 原表被 Excel 占用时保留现场，先提供同一归档的新排版副本。
+                try:
+                    temporary.replace(self.preview)
+                except PermissionError:
+                    pass
+                self.dirty = True
+                return False
+            self.layout_marker.write_text(LAYOUT_VERSION, encoding="utf8")
+            self.dirty = False
+            return True
+        finally:
+            temporary.unlink(missing_ok=True)

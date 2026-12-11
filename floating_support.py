@@ -1,0 +1,957 @@
+"""Windows 群聊客服悬浮球。窗口绑定、截图轮询和草稿任务相互独立。"""
+
+import argparse
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+from queue import Empty, Queue
+import re
+import sys
+import time
+import tkinter as tk
+from tkinter import messagebox, ttk
+from uuid import uuid4
+
+from PIL import Image, ImageTk
+
+from floating_capture import MAIN_TITLES, Timeline, WindowProbe, title_key
+from desktop_alpha import FloatingAlpha
+from floating_motion import animate, animations_enabled, ease_out, keyed_sprite
+from model_settings import apply_settings, read_settings, runtime_path
+from support_archive import AnswerRecord, SupportArchive
+from support_panel import DraftPanel
+from support_harness import post, run_harness
+from support_dock import DragHalo
+from support_visual import TINTS, ball_image
+
+
+COLORS = {"paper": "#fbfaf5", "ink": "#172d27", "muted": "#3f5a51",
+          "accent": "#175845", "ring": "#afe1bd", "off": "#34433d", "border": "#d4e2d6",
+          "answer": "#edf4ed", "gold": "#b39668", "surface": "#f4f2e9"}
+MASK = "#ff00ff"
+VISUALS = Path(__file__).resolve().with_name("visuals")
+MOTION = {"capture": 216, "release": 190, "popup": 183, "update": 230}
+
+def request_draft(endpoint, token, name, update, previous=""):
+    payload = {"group": name, "lines": update.lines, "agentResearch": True}
+    if update.root_index < len(update.lines) - 1:
+        payload.update(rootIndex=update.root_index, previousDraft=previous)
+    question = post(endpoint, token, "/desktop/draft", payload)
+    result = run_harness(question, endpoint, token, runtime_path())
+    return {**result, "supplement": question.get("latestSupplement", ""),
+            "context": question, "people": update.case.people(),
+            "ocrAmbiguous": question.get("ocrAmbiguous", False),
+            "ocrAlternate": question.get("ocrLatestAlternate") or question.get("ocrOriginalAlternate") or ""}
+
+
+def ask_draft(endpoint, token, context, history, question):
+    prompt = {**context, "operatorQuestion": question, "operatorConversation": history[-5:], "automaticCheck": ""}
+    return run_harness(prompt, endpoint, token, runtime_path())
+
+
+@dataclass
+class DraftCard:
+    group_key: str
+    name: str
+    result: dict
+    case: str = ""
+    chat: list = field(default_factory=list)
+    chat_busy: bool = False
+    revision: int = 0
+
+
+class FloatingBall:
+    def __init__(self, root, probe, draft, receipt=None, ask=None):
+        self.root, self.probe, self.draft = root, probe, draft
+        self.receipt = receipt
+        self.ask = ask
+        self.archive = SupportArchive(runtime_path() / "客服归档")
+        self.archive_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="support-archive")
+        self.chat_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="support-chat")
+        self.archive_busy = False
+        self.groups = {}
+        self.binding_file = runtime_path() / "group-bindings.json"
+        try:
+            stored = json.loads(self.binding_file.read_text(encoding="utf8"))
+            self.resume_groups = {title_key(name): name for name in stored if isinstance(name, str)}
+        except (OSError, ValueError, TypeError):
+            self.resume_groups = {}
+        self.restore_at = 0.0
+        self.capture_paused = set()
+        self.checkpoints = deque(maxlen=60)
+        self.record_checkpoints = os.environ.get("VOM_FLOAT_TRACE") == "1"
+        self.events = Queue()
+        self.alerts = deque(maxlen=30)
+        self.cards = OrderedDict()
+        self.unread_updates = OrderedDict()
+        self.pending = OrderedDict()
+        self.copied = deque(maxlen=40)
+        self.capture_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="group-capture")
+        self.reply_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="support-draft")
+        self.panel = None
+        self.view = None
+        self.displayed_card = None
+        self.scanning = self.generating = self.binding = self.closed = False
+        self.press = None
+        self.dragged = False
+        self.hover_target = None
+        self.hover_epoch = 0
+        self.hover_at = 0.0
+        self.ball_paint = 0
+        self.ball_mode = "idle"
+        self.ball_diameter = 57
+        self.presented_orb = None
+        root.title("魔之谷客服悬浮球")
+        root.overrideredirect(True)
+        root.attributes("-topmost", True)
+        root.wm_attributes("-transparentcolor", MASK)
+        root.configure(bg=MASK)
+        root.geometry(f"72x72+{max(0, root.winfo_screenwidth() - 123)}+160")
+        self.halo = DragHalo(root)
+        self.canvas = tk.Canvas(root, width=72, height=72, highlightthickness=0, bg=MASK,
+                                takefocus=True)
+        self.canvas.pack()
+        self.orb = self.canvas.create_image(36, 36)
+        self.ball_alpha = FloatingAlpha(root, MASK)
+        self.orb_sources = {}
+        self.orb_cache = OrderedDict()
+        self.fallback_orb = None
+        for name in ("jade", "amber"):
+            path = VISUALS / f"orb-{name}.png"
+            if path.is_file():
+                with Image.open(path) as image:
+                    self.orb_sources[name] = image.convert("RGBA")
+        self.base_ball()
+        self.canvas.bind("<ButtonPress-1>", self.down)
+        self.canvas.bind("<B1-Motion>", self.move)
+        self.canvas.bind("<ButtonRelease-1>", self.drop)
+        self.canvas.bind("<Return>", lambda event: self.show_panel())
+        self.canvas.bind("<Button-3>", self.menu)
+        self.status = "拖到微信群开始读取，再拖到同一群停止。"
+        root.after(150, self.drain)
+        root.after(850, self.poll)
+        root.after(500, self.flush_archive)
+        self.record("ready", mode=os.environ.get("VOM_SUPPORT_HARNESS", "api"))
+
+    def record(self, event, **counts):
+        if not self.record_checkpoints:
+            return
+        # 验收只保留状态、计数和时间。玩家消息、身份和草稿正文均不写入日志。
+        self.checkpoints.append(dict(event=event, at=int(time.time()), active=len(self.groups), **counts))
+        path = runtime_path() / "acceptance.json"
+        fresh = path.with_suffix(".tmp")
+        try:
+            fresh.write_text(json.dumps(list(self.checkpoints)), encoding="utf-8")
+            fresh.replace(path)
+        except OSError:
+            pass
+
+    def set_status(self, message):
+        self.status = message
+        if self.panel and self.panel.winfo_exists() and self.status_text is not None:
+            self.status_text.configure(text=message)
+        if not self.press:
+            self.base_ball()
+
+    def base_ball(self):
+        self.paint_orb(self.ball_mode, self.ball_diameter)
+
+    def paint_orb(self, state, size):
+        dot = TINTS[state][0] if state in TINTS else (
+            "#efba7e" if self.unread_updates else "#a9d8b9" if self.groups else None)
+        key = state, size, dot
+        if key == self.presented_orb:
+            return
+        if key not in self.orb_cache:
+            asset = self.orb_sources.get("amber" if state == "stop" else "jade")
+            self.orb_cache[key] = ball_image(asset, size, state, dot)
+            if len(self.orb_cache) > 48:
+                self.orb_cache.popitem(last=False)
+        self.orb_cache.move_to_end(key)
+        frame = self.orb_cache[key]
+        if not self.ball_alpha.show(frame):
+            self.fallback_orb = ImageTk.PhotoImage(keyed_sprite(frame, frame.size), master=self.canvas)
+            self.canvas.itemconfigure(self.orb, image=self.fallback_orb)
+        self.presented_orb = key
+
+    def animate_ball(self, mode="idle", confirmed=False):
+        self.ball_paint += 1
+        paint = self.ball_paint
+        self.ball_mode = mode
+        origin = self.ball_diameter
+        target = 57 if mode == "idle" else 61 if confirmed else 60
+
+        def draw(progress):
+            self.ball_diameter = round(origin + (target - origin) * ease_out(progress))
+            self.base_ball()
+
+        duration = MOTION["release" if mode == "stop" else "capture"] if confirmed else 125
+        animate(self.root, duration if animations_enabled() else 0, draw,
+                lambda: paint == self.ball_paint and not self.closed)
+        if confirmed:
+            self.root.after(260, lambda: self.animate_ball() if paint == self.ball_paint and not self.closed else None)
+
+    def down(self, event):
+        self.press = (event.x_root, event.y_root, event.x, event.y)
+        self.dragged = False
+        self.hover_at = 0.0
+        self.halo.clear()
+
+    def move(self, event):
+        if not self.press:
+            return
+        x0, y0, dx, dy = self.press
+        if abs(event.x_root - x0) + abs(event.y_root - y0) >= 8:
+            if not self.dragged:
+                self.animate_ball("check")
+            self.dragged = True
+        if self.dragged:
+            self.place(self.root, event.x_root - dx, event.y_root - dy)
+            self.preview_near(event.x_root, event.y_root)
+
+    def preview_near(self, x, y):
+        _, _, dx, dy = self.press
+        point = x - dx + 36, y - dy + 36
+        now = time.monotonic()
+        if now - self.hover_at < .075:
+            if self.hover_target:
+                self.halo.follow(point)
+            return
+        self.hover_at = now
+        candidate = self.probe.near_window(x, y)
+        if candidate == self.hover_target:
+            self.halo.follow(point)
+            return
+        self.hover_target = candidate
+        self.hover_epoch += 1
+        serial = self.hover_epoch
+        if candidate is None:
+            self.halo.clear()
+            self.animate_ball("check")
+            return
+        hwnd, rect = candidate
+        bound = next((group for group, _ in self.groups.values()
+                      if group.hwnd == hwnd and group.caption not in MAIN_TITLES), None)
+        known_title = os.environ.get("Support__Desktop__HistoryTitle", "")
+        known = bool(known_title) and title_key(self.probe.caption(hwnd)) == title_key(known_title)
+        mode = "stop" if bound else "start" if known else "check"
+        self.halo.draw(rect, mode, point=point)
+        self.animate_ball(mode)
+        if bound or known:
+            return
+
+        def recognize():
+            try:
+                group = self.probe.inspect_window(hwnd)
+            except (RuntimeError, OSError, ValueError):
+                group = None
+            self.events.put(("hover", (serial, group)))
+
+        # 悬停的 OCR 在采集线程排队；移出窗口后丢弃过时结果。
+        self.capture_pool.submit(recognize)
+
+    @staticmethod
+    def place(window, x, y):
+        # 使用屏幕坐标，让第二块屏幕位于主屏左侧时也能拖动。
+        user = ctypes.windll.user32
+        user.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user.GetAncestor.restype = wintypes.HWND
+        user.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                      ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        handle = user.GetAncestor(window.winfo_id(), 2)
+        user.SetWindowPos(handle, None, int(x), int(y), 0, 0, 0x0015)
+
+    def drop(self, event):
+        self.press = None
+        if not self.dragged:
+            self.show_panel()
+            return
+        if self.binding:
+            return
+        self.binding = True
+        self.hover_epoch += 1
+        self.hover_target = None
+        # 直接在窗口层级中跳过助手的窗口，球、光幕和原卡留在原位等回执。
+        self.resolve_drop((event.x_root, event.y_root))
+
+    def resolve_drop(self, pos):
+        nearby = self.probe.near_window(*pos)
+        if not nearby:
+            self.bind_group(None)
+            return
+        target, rect = nearby
+
+        def work():
+            # 落点已锁定，OCR 在只读线程执行，拖动不受识别耗时影响。
+            try:
+                group = self.probe.inspect_window(target)
+                self.events.put(("binding-result", (group, rect)))
+            except (RuntimeError, OSError, ValueError) as error:
+                self.events.put(("binding-error", str(error)))
+
+        self.capture_pool.submit(work)
+
+    def bind_group(self, group, rect=None):
+        self.binding = False
+        if group is None:
+            # 移动到非微信区域只改变球的位置，原来绑定的群继续读取。
+            self.halo.clear()
+            self.animate_ball()
+            return
+        key = title_key(group.name)
+        if key in self.groups or key in self.resume_groups:
+            self.groups.pop(key, None)
+            self.resume_groups.pop(key, None)
+            self.capture_paused.discard(key)
+            self.alerts = deque((item for item in self.alerts if item.group_key != key), maxlen=30)
+            self.cards = OrderedDict((item, card) for item, card in self.cards.items() if card.group_key != key)
+            self.unread_updates = OrderedDict((item, card) for item, card in self.unread_updates.items() if card.group_key != key)
+            self.pending = OrderedDict((item, job) for item, job in self.pending.items() if item[0] != key)
+            if self.displayed_card and self.displayed_card.group_key == key:
+                self.displayed_card = None
+                if self.panel and self.panel.winfo_exists():
+                    self.panel.withdraw()
+            self.set_status(f"已停止读取 {group.name}。")
+            self.record("unbound")
+            pulse = "stop"
+        else:
+            self.groups[key] = (group, Timeline())
+            self.set_status(f"正在建立历史基线 · {len(self.groups)} 个群")
+            self.record("bound")
+            pulse = "start"
+        self.save_bindings()
+        if rect:
+            self.halo.flash(rect, pulse)
+        self.animate_ball(pulse, confirmed=True)
+
+    def resume_bound_group(self, name):
+        # 只在已授权的同一群恢复测试进程时复位绑定，不切微信会话或模拟输入。
+        confirmed = os.environ.get("Support__Desktop__HistoryTitle", "")
+        if confirmed and title_key(confirmed) == title_key(name):
+            self.resume_groups[title_key(name)] = name
+            self.save_bindings()
+
+    def save_bindings(self):
+        # 更新只替换程序；已绑定和暂未打开的目标群保留在独立的数据目录。
+        names = [*self.resume_groups.values(), *(group.name for group, _ in self.groups.values())]
+        temporary = self.binding_file.with_suffix(".tmp")
+        try:
+            temporary.write_text(json.dumps(names, ensure_ascii=False), encoding="utf8")
+            temporary.replace(self.binding_file)
+        except OSError:
+            self.set_status("暂时无法保存群绑定。")
+
+    def restore_bindings(self):
+        self.restore_at = time.monotonic() + 8
+        self.binding = True
+        names = tuple(self.resume_groups.values())
+
+        def work():
+            restored = []
+            for name in names:
+                try:
+                    matches = self.probe.screen._candidates((name,))
+                    group = self.probe.inspect_window(matches[0][0]) if len(matches) == 1 else None
+                    if group and title_key(group.name) == title_key(name):
+                        restored.append(group)
+                except (RuntimeError, OSError, ValueError):
+                    continue
+            self.events.put(("restored-bindings", restored))
+
+        self.capture_pool.submit(work)
+
+    def poll(self):
+        if self.resume_groups and not (self.scanning or self.binding or self.dragged) and time.monotonic() >= self.restore_at:
+            self.restore_bindings()
+        if not self.scanning and not self.binding and self.groups:
+            self.scanning = True
+            bindings = tuple(self.groups.items())
+
+            def work():
+                rows = []
+                for key, (group, timeline) in bindings:
+                    try:
+                        messages, latest = self.probe.read(group)
+                        rows.append((key, timeline, messages, latest, ""))
+                    except (RuntimeError, OSError, ValueError) as error:
+                        rows.append((key, timeline, [], False, str(error)))
+                self.events.put(("capture", rows))
+
+            self.capture_pool.submit(work)
+        self.root.after(1600, self.poll)
+
+    def add_jobs(self, results):
+        self.scanning = False
+        waiting = None
+        read = 0
+        browsing = 0
+        for key, timeline, messages, latest, error in results:
+            current = self.groups.get(key)
+            if not current or current[1] is not timeline:
+                continue
+            if error:
+                waiting = error
+                if key not in self.capture_paused:
+                    # 验收区分等待窗口和群里安静，只记状态变化，不记录群名或聊天内容。
+                    self.capture_paused.add(key)
+                    self.record("capture_paused")
+                continue
+            if key in self.capture_paused:
+                self.capture_paused.discard(key)
+                self.record("capture_resumed", latest=latest)
+            read += 1
+            browsing += int(not latest)
+            was_ready = timeline.previous is not None
+            jobs = timeline.ingest(messages, latest)
+            for sent in timeline.posted:
+                self.observe_reply(key, sent)
+            if not was_ready and timeline.previous is not None:
+                self.record("live_ready", visible=len(messages))
+            if timeline.new_text_count:
+                self.record("new_text", count=timeline.new_text_count, candidates=len(jobs))
+            for job in jobs:
+                self.record("captured_feedback", case=job.case.id, revision=job.revision,
+                            same_sender=job.followup, ocr_review=bool(job.lines[-1].get("ocrUncertain")))
+                # 同一草稿有多条待处理补充时只送最新版本，排队位置保持不变。
+                self.pending[key, job.case.id] = (timeline, current[0].name, job)
+                if len(self.pending) > 50:
+                    self.pending.popitem(last=False)
+        if browsing and browsing == read and not waiting:
+            self.set_status("正在读历史页 · 回到群聊最新消息后开始实时提示")
+        elif read:
+            self.set_status(f"{read} 个群读取中" + (f" · {len(self.groups) - read} 个等待窗口" if waiting else ""))
+        elif waiting:
+            self.set_status(waiting)
+        self.next_reply()
+
+    def next_reply(self):
+        if self.generating or not self.pending:
+            return
+        self.generating = True
+        card_key, (timeline, name, update) = self.pending.popitem(last=False)
+        card = self.cards.get(card_key)
+        if update.joined and card is not None and card.revision == update.revision - 1:
+            self.generating = False
+            result = {**card.result, "people": update.case.people()}
+            self.finish_draft(card_key, timeline, name, update, result)
+            self.root.after(0, self.next_reply)
+            return
+        previous = card.result.get("reply", "") if card and card.result.get("modelCompleted") else ""
+
+        def work():
+            try:
+                result = self.draft(name, update, previous)
+            except (OSError, ValueError):
+                result = dict(kind="error", question="", reply="草稿暂未生成，可以先回原群核对。",
+                              note="本机客服服务或模型 API 暂不可用。")
+            self.events.put(("draft", (card_key, timeline, name, update, result)))
+
+        self.reply_pool.submit(work)
+
+    def finish_draft(self, card_key, timeline, name, update, result):
+        current = self.groups.get(card_key[0])
+        if not current or current[1] is not timeline or update.revision != update.case.revision:
+            return
+        if result.get("kind") == "ignore":
+            return
+        result = {**result, "people": update.case.people()}
+        archive = getattr(self, "archive", None)
+        if archive:
+            shots = [update.case.original.evidence, *(part.evidence for part in update.case.supplements)]
+            self.archive_answer(update.case.id, update.revision, name, result, shots)
+        if result.get("modelCompleted"):
+            update.case.expect_detail(result.get("reply", ""))
+        fields = dict(case=update.case.id, revision=update.revision, model=bool(result.get("modelCompleted")),
+                      researched=bool(result.get("researchPerformed")), history=result.get("historyMatches", 0),
+                      sources=len(result.get("sources", [])), mode=result.get("modelMode", os.environ.get("VOM_SUPPORT_HARNESS", "api")),
+                      reproduction=(result.get("reproduction") or {}).get("state", ""))
+        card = self.cards.get(card_key)
+        if card:
+            if card.result.get("modelCompleted") and not result.get("modelCompleted"):
+                # 更新失败时保留上一版有效草稿，便于客服继续核对。
+                self.record("draft_update_failed", popup=False, **fields)
+                return
+            card.result = result
+            card.revision = update.revision
+            self.cards.move_to_end(card_key)
+            if self.displayed_card is card and self.panel and self.panel.winfo_viewable():
+                self.refresh_card(card)
+            else:
+                self.unread_updates[card_key] = card
+                self.base_ball()
+            self.record("draft_updated", popup=False, **fields)
+            self.track_reproduction(card_key, card)
+            return
+        card = DraftCard(card_key[0], name, result, update.case.id, revision=update.revision)
+        self.cards[card_key] = card
+        if len(self.cards) > 120:
+            expired, _ = self.cards.popitem(last=False)
+            self.unread_updates.pop(expired, None)
+        if update.case.draft_recorded:
+            self.unread_updates[card_key] = card
+            self.base_ball()
+            self.record("draft_updated", popup=False, **fields)
+            self.track_reproduction(card_key, card)
+            return
+        update.case.draft_recorded = True
+        occupied = bool(self.alerts) and self.panel and self.panel.winfo_viewable()
+        self.alerts.append(card)
+        if occupied and self.read_button and self.read_button.winfo_exists():
+            self.read_button.configure(text=f"已阅 ({len(self.alerts)})")
+            self.record("draft_queued", popup=False, **fields)
+        else:
+            self.show_panel(entrance=True)
+            self.record("draft_shown", popup=True, **fields)
+        self.track_reproduction(card_key, card)
+
+    def track_reproduction(self, key, card):
+        reproduction = card.result.get("reproduction") or {}
+        job_id = reproduction.get("jobId")
+        if reproduction.get("state") != "pending" or not job_id or not self.receipt:
+            return
+
+        def poll():
+            if self.closed or self.cards.get(key) is not card or card.result.get("reproduction") is not reproduction:
+                return
+
+            def work():
+                try:
+                    receipt = self.receipt(job_id)
+                except (OSError, ValueError):
+                    receipt = None
+                self.events.put(("receipt", (key, card, reproduction, receipt, poll)))
+
+            self.capture_pool.submit(work)
+
+        self.root.after(6000, poll)
+
+    def apply_receipt(self, key, card, previous, receipt, poll):
+        if self.cards.get(key) is not card or card.result.get("reproduction") is not previous:
+            return
+        if not receipt or receipt.get("state") == "pending":
+            self.root.after(6000, poll)
+            return
+        # 长测试补写同一张卡片的客观回执，已关闭的卡片用角标提示，无需重新调用模型或弹窗。
+        card.result["reproduction"] = receipt
+        if self.displayed_card is card and self.panel and self.panel.winfo_viewable():
+            self.refresh_card(card)
+        else:
+            self.unread_updates[key] = card
+            self.base_ball()
+        self.record("reproduction_completed", case=key[1], reproduction=receipt.get("state"), popup=False)
+
+    def drain(self):
+        try:
+            while True:
+                kind, content = self.events.get_nowait()
+                if kind == "binding-result":
+                    self.bind_group(*content)
+                elif kind == "hover":
+                    serial, group = content
+                    if serial == self.hover_epoch and self.hover_target and self.press:
+                        if group:
+                            key = title_key(group.name)
+                            mode = "stop" if key in self.groups or key in self.resume_groups else "start"
+                            self.halo.draw(self.hover_target[1], mode)
+                            self.animate_ball(mode)
+                        else:
+                            self.halo.clear()
+                            self.animate_ball("check")
+                elif kind == "restored-bindings":
+                    self.binding = False
+                    for group in content:
+                        key = title_key(group.name)
+                        if key in self.resume_groups:
+                            self.resume_groups.pop(key)
+                            self.bind_group(group)
+                elif kind == "binding-error":
+                    self.binding = False
+                    self.halo.clear()
+                    self.animate_ball()
+                    self.set_status(content)
+                    self.show_panel()
+                elif kind == "capture":
+                    self.add_jobs(content)
+                elif kind == "receipt":
+                    self.apply_receipt(*content)
+                elif kind == "chat":
+                    self.finish_chat(*content)
+                elif kind == "archive-flush":
+                    self.archive_busy = False
+                else:
+                    self.generating = False
+                    self.finish_draft(*content)
+                    self.next_reply()
+        except Empty:
+            pass
+        if not self.closed:
+            self.root.after(125, self.drain)
+
+    def show_panel(self, entrance=False, recent=False):
+        if self.panel:
+            self.panel.destroy()
+        panel = self.panel = tk.Toplevel(self.root)
+        panel.withdraw()
+        if entrance:
+            panel.overrideredirect(True)
+        self.read_button = None
+        self.view = self.status_text = None
+        updated = not entrance and bool(self.unread_updates)
+        if updated:
+            _, self.displayed_card = self.unread_updates.popitem(last=True)
+            self.base_ball()
+        else:
+            self.displayed_card = (next(reversed(self.cards.values())) if recent and self.cards else
+                                   self.alerts[0] if self.alerts else None)
+        panel.title("魔之谷客服提示")
+        panel.attributes("-topmost", True)
+        panel.resizable(False, False)
+        panel.configure(bg=COLORS["paper"])
+        area = tk.Frame(panel, bg=COLORS["paper"], padx=17, pady=15, highlightthickness=1,
+                        highlightbackground=COLORS["gold"])
+        area.pack(fill="both", expand=True)
+
+        def label(value, color="ink", size=10, bold=False):
+            item = tk.Label(area, text=value, anchor="w", justify="left", wraplength=340,
+                            bg=COLORS["paper"], fg=COLORS[color],
+                            font=("Microsoft YaHei UI", size, "bold" if bold else "normal"))
+            item.pack(fill="x", pady=(0, 6))
+            return item
+
+        if self.displayed_card:
+            card = self.displayed_card
+            compact = recent or updated
+            self.view = DraftPanel(area, COLORS, card, self.copy, panel.withdraw if compact else self.dismiss,
+                                   self.start_chat, self.activate_drawer, compact=compact)
+            if not compact:
+                self.read_button = self.view.read_button
+                self.read_button.configure(text=f"已阅 ({len(self.alerts)})")
+            self.view.render()
+        elif self.groups:
+            label("客服提示", "accent", 13, True)
+            self.status_text = label(self.status, "muted", 9)
+            for group, _ in list(self.groups.values())[:6]:
+                label(group.name[:90], "muted")
+        else:
+            label("客服提示", "accent", 13, True)
+            self.status_text = label(self.status, "muted", 9)
+        panel.update_idletasks()
+        x = self.root.winfo_x() - panel.winfo_reqwidth() - 9
+        if x < 0:
+            x = self.root.winfo_x() + 70
+        y = max(0, min(self.root.winfo_y(), panel.winfo_screenheight() - panel.winfo_reqheight() - 70))
+        if entrance:
+            # 自动提示不激活窗口，沿球的方向平移少量像素并淡入。
+            user = self.halo.user
+            handle = user.GetAncestor(panel.winfo_id(), 2)
+            flags = user.GetWindowLongW(handle, -20)
+            user.SetWindowLongW(handle, -20, flags | 0x08000000)
+            duration = MOTION["popup"] if animations_enabled() else 0
+            toward_ball = 1 if x < self.root.winfo_x() else -1
+            if duration:
+                panel.attributes("-alpha", .34)
+            panel.deiconify()
+            panel.update_idletasks()
+            # Tk 取消隐藏时可能重建系统窗口，按实际显示的句柄补齐非激活样式。
+            actual = user.GetAncestor(panel.winfo_id(), 2)
+            flags = user.GetWindowLongW(actual, -20)
+            user.SetWindowLongW(actual, -20, flags | 0x08000000)
+
+            def draw(progress):
+                eased = ease_out(progress)
+                panel.attributes("-alpha", .34 + .66 * eased)
+                self.place(panel, x + toward_ball * round(15 * (1 - eased)), y)
+
+            animate(panel, duration, draw, lambda: self.panel is panel and panel.winfo_exists())
+        else:
+            panel.deiconify()
+            self.place(panel, x, y)
+
+    def refresh_card(self, card):
+        # 在原窗口更新现有控件和复制目标，不重建窗口或重播入场动效。
+        if self.view and self.displayed_card is card:
+            self.view.render()
+            self.view.people.configure(fg=COLORS["gold"])
+            current = self.view
+            self.root.after(MOTION["update"], lambda: current.people.configure(fg=COLORS["accent"])
+                            if self.view is current and current.people.winfo_exists() else None)
+
+    def activate_drawer(self):
+        # 用户主动展开后可输入，自动弹卡仍保持不抢焦点。
+        self.panel.update_idletasks()
+        user = self.halo.user
+        hwnd = user.GetAncestor(self.panel.winfo_id(), 2)
+        user.SetWindowLongW(hwnd, -20, user.GetWindowLongW(hwnd, -20) & ~0x08000000)
+        y = min(self.panel.winfo_y(), self.panel.winfo_screenheight() - self.panel.winfo_reqheight() - 46)
+        self.place(self.panel, self.panel.winfo_x(), max(0, y))
+
+    def start_chat(self, card, question):
+        context = card.result.get("context")
+        if not self.ask or not context:
+            return False
+        history = [dict(item) for item in card.chat if item.get("answer")]
+        turn = {"question": question}
+        card.chat.append(turn)
+        card.chat_busy = True
+
+        def work():
+            try:
+                result = self.ask(context, history, question)
+            except (OSError, ValueError):
+                result = {}
+            self.events.put(("chat", (card, turn, result)))
+
+        self.chat_pool.submit(work)
+        return True
+
+    def finish_chat(self, card, turn, result):
+        card.chat_busy = False
+        turn["answer"] = result.get("reply") if result.get("modelCompleted") else "此次未收到模型答复，可以重新提问。"
+        if result.get("modelCompleted"):
+            self.archive_answer(card.case + "-desk-" + uuid4().hex[:8], 1, card.name,
+                                {**result, "people": ["客服"], "question": turn["question"], "context": card.result.get("context")},
+                                (), "内部追问")
+        if self.view and self.displayed_card is card and self.panel and self.panel.winfo_exists():
+            self.view.render_chat()
+
+    def archive_answer(self, case, revision, group, result, captures, kind="草稿"):
+        mode = result.get("modelMode") or os.environ.get("VOM_SUPPORT_HARNESS", "api")
+        writer = {"codex": "Codex（登录）", "api": "API Agent", "mcp": "MCP Agent"}.get(mode, "客服助手")
+        release = (result.get("reproduction") or {}).get("playerRelease") or ""
+        context = result.get("context") or {}
+        version = release or ("玩家版本待核 · 本机 " + context["playerRelease"] if context.get("playerRelease") else "玩家版本待核")
+        question = result.get("question", "")
+        if result.get("supplement"):
+            question += "\n补充  " + result["supplement"]
+        if kind == "已观察群回复":
+            writer = "本机微信账号"
+        elif not result.get("modelCompleted"):
+            writer = "待人工核对"
+        entry = AnswerRecord(case, revision, group, "、".join(result.get("people") or ["昵称待核对"]),
+                             question, result.get("reply", ""), writer, version, kind, time.time())
+        self.archive_pool.submit(self.archive.write, entry, tuple(captures))
+        self.flush_archive(schedule=False)
+
+    def flush_archive(self, schedule=True):
+        if not self.closed and not self.archive_busy:
+            self.archive_busy = True
+
+            def work():
+                try:
+                    self.archive.flush()
+                finally:
+                    self.events.put(("archive-flush", None))
+
+            self.archive_pool.submit(work)
+        if schedule and not self.closed:
+            self.root.after(20000, self.flush_archive)
+
+    def copy(self, text):
+        if text:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            if self.displayed_card:
+                self.copied.append((time.monotonic(), self.displayed_card, dict(self.displayed_card.result)))
+
+    def observe_reply(self, group_key, message):
+        # 剪贴板动作本身不能当作已发。只在同一群看见新的本人气泡且正文一致，才单独登记。
+        clean_reply = lambda value: re.sub(r"[\W_]+", "", value)
+        observed = clean_reply(message.text)
+        if len(observed) < 2:
+            return
+        for item in reversed(self.copied):
+            copied_at, card, snapshot = item
+            if time.monotonic() - copied_at > 600:
+                break
+            if card.group_key == group_key and clean_reply(snapshot.get("reply", "")) == observed:
+                self.copied.remove(item)
+                self.archive_answer(card.case + "-sent-" + uuid4().hex[:8], 1, card.name,
+                                    {**snapshot, "reply": message.text}, (message.evidence,), "已观察群回复")
+                return
+
+    def dismiss(self):
+        self.alerts = deque((card for card in self.alerts if card is not self.displayed_card), maxlen=30)
+        self.show_panel(entrance=bool(self.alerts))
+
+    def menu(self, event):
+        menu = tk.Menu(self.root, tearoff=False)
+        menu.add_command(label="查看客服提示", command=self.show_panel)
+        if self.cards:
+            menu.add_command(label="查看最近草稿", command=lambda: self.show_panel(recent=True))
+        if self.archive.open_path.is_file():
+            menu.add_command(label="打开问答 Excel", command=lambda: os.startfile(self.archive.open_path))
+        menu.add_command(label="模型设置", command=self.model_settings)
+        if os.environ.get("VOM_FLOAT_UPDATES"):
+            menu.add_command(label="应用更新", command=self.update_dialog)
+        menu.add_command(label="停止全部读取", command=self.stop_all)
+        menu.add_separator()
+        menu.add_command(label="退出客服悬浮球", command=self.close)
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def update_dialog(self):
+        cache = Path(os.environ["VOM_FLOAT_UPDATES"])
+        dialog = tk.Toplevel(self.root)
+        dialog.title("应用更新")
+        dialog.attributes("-topmost", True)
+        status = ttk.Label(dialog, padding=(18, 16), width=35)
+        status.pack(fill="x")
+        buttons = ttk.Frame(dialog, padding=(18, 0, 18, 14))
+        buttons.pack(fill="x")
+
+        def request(name):
+            try:
+                cache.mkdir(parents=True, exist_ok=True)
+                (cache / name).touch()
+                return True
+            except OSError:
+                messagebox.showerror("应用更新", "本机暂时无法写入更新目录。", parent=dialog)
+                return False
+
+        def restart_now():
+            if self.generating or self.pending:
+                messagebox.showinfo("应用更新", "当前答复或实测仍在进行，结束后可更新。", parent=dialog)
+            elif request("restart.request"):
+                self.close()
+
+        ttk.Button(buttons, text="检查更新", command=lambda: request("check.request")).pack(side="left")
+        apply = ttk.Button(buttons, text="更新并重启", command=restart_now, state="disabled")
+        apply.pack(side="right")
+
+        def refresh():
+            if not dialog.winfo_exists():
+                return
+            try:
+                state = json.loads((cache / "status.json").read_text(encoding="utf8"))
+            except (OSError, ValueError):
+                state = {}
+            status.configure(text=state.get("message", "正在连接 GitHub…"))
+            apply.configure(state="normal" if state.get("ready") else "disabled")
+            dialog.after(700, refresh)
+
+        refresh()
+
+    def model_settings(self):
+        dialog = tk.Toplevel(self.root)
+        dialog.title("客服模型设置")
+        dialog.attributes("-topmost", True)
+        dialog.resizable(False, False)
+        body = ttk.Frame(dialog, padding=16)
+        body.pack(fill="both")
+        try:
+            mode, url, model, key = read_settings()
+        except (OSError, ValueError, KeyError):
+            mode, url, model, key = "api", "https://api.deepseek.com", "", ""
+        modes = {"内嵌 Agent · 模型 API": "api", "Codex 登录账号": "codex",
+                 "外部 Agent · MCP 回填": "mcp", "仅提示 · 人工处理": "none"}
+        selected = tk.StringVar(value=next((title for title, code in modes.items() if code == mode), next(iter(modes))))
+        ttk.Label(body, text="模型模式").pack(anchor="w", pady=(0, 4))
+        selector = ttk.Combobox(body, state="readonly", values=list(modes), textvariable=selected, width=39)
+        selector.pack(fill="x")
+        entries = []
+        for caption, value, concealed in (("API 地址", url, ""), ("模型 ID", model, ""), ("API 密钥", key, "•")):
+            label = ttk.Label(body, text=caption)
+            label.pack(anchor="w", pady=(9, 3))
+            entry = ttk.Entry(body, width=45, show=concealed)
+            entry.insert(0, value)
+            entry.pack(fill="x")
+            entries.append(entry)
+        feedback = tk.Label(body, text="", justify="left", wraplength=300, fg="#813b27")
+        feedback.pack(anchor="w", pady=(8, 0))
+
+        def refresh_fields(_event=None):
+            state = "normal" if modes[selected.get()] == "api" else "disabled"
+            for entry in entries:
+                entry.configure(state=state)
+
+        def save():
+            try:
+                apply_settings((modes[selected.get()], *(entry.get().strip() for entry in entries)), persist=True)
+            except (OSError, ValueError) as error:
+                feedback.configure(text=str(error))
+            else:
+                self.set_status("模型设置已保存，下一条反馈使用新设置。")
+                dialog.destroy()
+
+        selector.bind("<<ComboboxSelected>>", refresh_fields)
+        refresh_fields()
+        ttk.Button(body, text="保存设置", command=save).pack(anchor="e", pady=(10, 0))
+
+    def stop_all(self):
+        self.groups.clear()
+        self.resume_groups.clear()
+        self.save_bindings()
+        self.capture_paused.clear()
+        self.alerts.clear()
+        self.cards.clear()
+        self.unread_updates.clear()
+        self.pending.clear()
+        self.halo.clear()
+        self.set_status("已停止读取所有群。")
+        self.record("stopped")
+        if self.panel and self.panel.winfo_exists():
+            self.show_panel()
+
+    def close(self):
+        self.closed = True
+        self.save_bindings()
+        self.capture_pool.shutdown(wait=False, cancel_futures=True)
+        self.reply_pool.shutdown(wait=False, cancel_futures=True)
+        self.chat_pool.shutdown(wait=False, cancel_futures=True)
+        self.archive_pool.shutdown(wait=False, cancel_futures=False)
+        self.halo.close()
+        self.ball_alpha.surface.close()
+        self.root.destroy()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    portable = getattr(sys, "frozen", False) or os.environ.get("VOM_PORTABLE_RUNTIME") == "1"
+    local_peer = None if portable else os.environ.get("VOM_OCR_PEER", "C:/WEIXIN")
+    parser.add_argument("--peer", type=Path, default=Path(local_peer) if local_peer else None)
+    parser.add_argument("--port", type=int, default=5208)
+    parser.add_argument("--probe", help="只核对指定的已打开群窗口，输出识别条数")
+    args = parser.parse_args()
+    ctypes.windll.user32.SetProcessDPIAware()
+    probe = WindowProbe(args.peer)
+    if args.probe:
+        pairs = probe.screen._candidates((args.probe,))
+        if len(pairs) != 1:
+            print("没有找到唯一的对应微信群窗口")
+            return 1
+        hwnd, pid = pairs[0]
+        _, name = probe.frame(hwnd, pid, args.probe)
+        if not name:
+            print("没有识别到群成员数")
+            return 1
+        from floating_capture import Group
+        group = Group(hwnd, pid, args.probe, name)
+        rows, latest = probe.read(group)
+        print(f"已识别目标群标题和成员数，可见文本 {len(rows)} 条，当前为{'最新' if latest else '历史'}页")
+        return 0
+    token = os.environ.get("VOM_DESKTOP_KEY", "")
+    if len(token) < 32 or not 1024 <= args.port <= 65535:
+        raise SystemExit("请用魔之谷客服应用启动悬浮球。")
+    try:
+        apply_settings(read_settings())
+    except (OSError, ValueError, KeyError):
+        pass
+    root = tk.Tk()
+    endpoint = f"http://127.0.0.1:{args.port}"
+    ball = FloatingBall(root, probe, lambda name, update, previous: request_draft(endpoint, token, name, update, previous),
+                        lambda job: post(endpoint, token, "/desktop/reproduce/status", {"jobId": job}, timeout=3),
+                        lambda context, history, question: ask_draft(endpoint, token, context, history, question))
+    root.protocol("WM_DELETE_WINDOW", ball.close)
+    resume = os.environ.pop("VOM_FLOAT_RESUME_GROUP", "")
+    if resume:
+        ball.resume_bound_group(resume)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,13 @@
+.build/
+bin/
+obj/
+node_modules/
+__pycache__/
+*.pyc
+*.pfx
+*.pem
+*.sqlite*
+*.jsonl
+*.xlsx
+.env*
+support.local.json

@@ -1,0 +1,40 @@
+{
+  "Support": {
+    "Demo": false,
+    "DataDirectory": "",
+    "PublicOrigin": "",
+    "WeCom": {
+      "CorpId": "",
+      "AgentId": "",
+      "AppSecret": "",
+      "Staff": [],
+      "Technicians": []
+    },
+    "Archive": {
+      "Enabled": false,
+      "ProbeOnly": true,
+      "Secret": "",
+      "ProbeText": "",
+      "ProbeStartUtc": null,
+      "MonitorMatchedGroup": false,
+      "PrivateKeyFiles": {},
+      "Groups": {},
+      "Staff": []
+    },
+    "MoectHistory": {
+      "Directory": "",
+      "Session": ""
+    },
+    "Model": {
+      "BaseUrl": "",
+      "ApiKey": "",
+      "Name": "",
+      "JsonMode": true
+    },
+    "Knowledge": {
+      "BaseUrl": "",
+      "ApiKey": "",
+      "BaseIds": []
+    }
+  }
+}

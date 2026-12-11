@@ -1,0 +1,147 @@
+"""客服台账版式：优先阅读问答，右侧保留取证字段。"""
+
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
+import re
+
+from openpyxl import Workbook
+from openpyxl.drawing.image import Image as WorkbookImage
+from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, OneCellAnchor
+from openpyxl.drawing.xdr import XDRPositiveSize2D
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+from openpyxl.utils.units import pixels_to_EMU
+from PIL import Image
+
+
+LAYOUT_VERSION = "2"
+CHINA = timezone(timedelta(hours=8))
+CONTROL = re.compile(r"[\x00-\x08\x0B-\x0C\x0E-\x1F]")
+FONT = "Microsoft YaHei UI"
+INK, SUBTLE, ACCENT, LINE = "162E28", "476158", "25654F", "D9E4DF"
+COLUMNS = ("状态", "提问人", "玩家问题", "客服答复", "时间", "回答人", "游戏版本", "截图证据", "会话")
+WIDTHS = (13, 15, 29, 39, 17, 17, 21, 17, 18)
+
+
+def paint(cell, *, fill=None, color=INK, size=11, bold=False, horizontal="left", indent=1, valign="center", wrap=False):
+    if fill:
+        cell.fill = PatternFill("solid", fgColor=fill)
+    cell.font = Font(name=FONT, color=color, size=size, bold=bold)
+    cell.alignment = Alignment(horizontal=horizontal, vertical=valign, indent=indent, wrap_text=wrap)
+
+
+def block(sheet, row, start, stop, text, **style):
+    for col in range(start, stop + 1):
+        paint(sheet.cell(row, col), **style)
+    if stop > start:
+        sheet.merge_cells(start_row=row, start_column=start, end_row=row, end_column=stop)
+    sheet.cell(row, start).value = text
+
+
+def add_proof(sheet, row, entry, root):
+    cell = sheet[f"H{row}"]
+    if not entry["evidence"]:
+        return
+    target = root / entry["evidence"]
+    cell.hyperlink = target.absolute().as_uri()
+    cell.font = Font(name=FONT, size=10, color=ACCENT, underline="single")
+    if sheet.title != "客服问答" or row >= 49 or not target.is_file():
+        return
+    with Image.open(target) as original:
+        preview = original.convert("RGB")
+        preview.thumbnail((105, 48), Image.Resampling.LANCZOS)
+    data = BytesIO()
+    preview.save(data, format="PNG")
+    data.seek(0)
+    picture = WorkbookImage(data)
+    picture.anchor = OneCellAnchor(
+        _from=AnchorMarker(col=7, row=row - 1, colOff=pixels_to_EMU(7), rowOff=pixels_to_EMU(5)),
+        ext=XDRPositiveSize2D(pixels_to_EMU(preview.width), pixels_to_EMU(preview.height)))
+    sheet.add_image(picture)
+    cell.alignment = Alignment(vertical="bottom", indent=1)
+    sheet.row_dimensions[row].height = max(54, sheet.row_dimensions[row].height)
+
+
+def format_sheet(sheet, rows, root):
+    chat = sheet.title == "内部追问"
+    sheet.sheet_view.showGridLines = False
+    sheet.sheet_view.zoomScale = 95
+    sheet.freeze_panes = "A9"
+    sheet.sheet_properties.pageSetUpPr.fitToPage = True
+    sheet.page_setup.fitToWidth = 1
+    sheet.page_setup.fitToHeight = 0
+    sheet.page_setup.orientation = "landscape"
+    sheet.sheet_properties.tabColor = "708E84" if chat else "3A8064"
+    sheet.print_title_rows = "1:8"
+    for column, width in enumerate(WIDTHS, 1):
+        sheet.column_dimensions[get_column_letter(column)].width = width
+
+    # 空表也展示实际计数和下一步，不填示例数据。
+    block(sheet, 2, 1, 5, "内部追问" if chat else "魔之谷 · 客服问答", size=19, bold=True)
+    block(sheet, 2, 6, 9, "北京时间", color=SUBTLE, size=10, horizontal="right")
+    block(sheet, 3, 1, 9, "客服与模型的核对记录" if chat else "群消息归档 · 草稿与已观察到的回复", color=SUBTLE, size=10)
+    case_ids = {entry["case"].split("-")[0] for entry in rows}
+    responded = {entry["case"].split("-")[0] for entry in rows if entry["kind"] == "已观察群回复"}
+    if chat:
+        stats = ((1, 2, "追问", len(rows)), (3, 4, "关联问题", len(case_ids)),
+                 (5, 7, "最近记录", datetime.fromtimestamp(rows[0]["timestamp"], CHINA).strftime("%m-%d %H:%M") if rows else "—"))
+    else:
+        stats = ((1, 2, "问题", len(case_ids)), (3, 4, "已观察到回复", len(responded)),
+                 (5, 7, "待回告", len(case_ids - responded)))
+    for start, stop, label, value in stats:
+        block(sheet, 5, start, stop, label, fill="F0F5F2", color=SUBTLE, size=10)
+        block(sheet, 6, start, stop, value, fill="F0F5F2", color=ACCENT, size=21, bold=True)
+    for row, height in ((1, 10), (2, 34), (3, 22), (4, 8), (5, 18), (6, 33), (7, 12), (8, 28)):
+        sheet.row_dimensions[row].height = height
+    for column, title in enumerate(COLUMNS, 1):
+        title = {3: "追问", 4: "模型回答"}.get(column, title) if chat else title
+        cell = sheet.cell(8, column, title)
+        paint(cell, fill="E6EFEB", bold=True)
+        cell.border = Border(bottom=Side(style="thin", color="A7C0B3"))
+    if not rows:
+        for row in range(9, 14):
+            for cell in sheet[row][:9]:
+                cell.fill = PatternFill("solid", fgColor="F7F9F7")
+        block(sheet, 10, 1, 9, "暂无内部追问" if chat else "暂无客服问答", fill="F7F9F7",
+              size=14, bold=True, horizontal="center", indent=0)
+        block(sheet, 11, 1, 9, "在答复卡里向模型提问后，记录会出现在这里。" if chat else
+              "识别到玩家问题并生成答复后，记录和截图会出现在这里。", fill="F7F9F7",
+              color=SUBTLE, horizontal="center", indent=0)
+        sheet.row_dimensions[10].height = 29
+        sheet.row_dimensions[11].height = 24
+
+    for row, entry in enumerate(rows, 9):
+        local_time = datetime.fromtimestamp(entry["timestamp"], CHINA).replace(tzinfo=None)
+        values = (entry["kind"], entry["people"], entry["question"], entry["answer"], local_time,
+                  entry["writer"], entry["version"], "查看原图" if entry["evidence"] else "—", entry["group"])
+        text_height = max(len(entry["answer"]) // 20, len(entry["question"]) // 15, entry["answer"].count("\n"))
+        sheet.row_dimensions[row].height = max(40, min(152, 18 + 15 * text_height))
+        for column, value in enumerate(values, 1):
+            cell = sheet.cell(row, column)
+            if isinstance(value, str):
+                # 归档的消息可能以等号开头，始终按文本存储。
+                cell.value = CONTROL.sub("", value)[:32767]
+                cell.data_type = "s"
+            else:
+                cell.value = value
+            paint(cell, fill="F1F6F3" if row % 2 == 0 else "FFFFFF",
+                  color=INK if column in (2, 3, 4) else SUBTLE, bold=column == 3,
+                  size=11 if column in (3, 4) else 10, valign="top", wrap=True)
+            cell.border = Border(bottom=Side(style="hair", color=LINE))
+        paint(sheet[f"A{row}"], fill="D9EFE3" if entry["kind"] == "已观察群回复" else "E9EEEC",
+              color=ACCENT if entry["kind"] == "已观察群回复" else SUBTLE, size=10, bold=True, wrap=True)
+        sheet[f"E{row}"].number_format = "mm-dd hh:mm"
+        add_proof(sheet, row, entry, root)
+    sheet.auto_filter.ref = f"A8:I{max(8, len(rows) + 8)}"
+
+
+def write_workbook(path, rows, root):
+    book = Workbook()
+    book.properties.title = "魔之谷 · 客服问答"
+    book.properties.identifier = "vom-support-archive-v" + LAYOUT_VERSION
+    first = book.active
+    first.title = "客服问答"
+    chat = book.create_sheet("内部追问")
+    format_sheet(first, [row for row in rows if row["kind"] != "内部追问"], root)
+    format_sheet(chat, [row for row in rows if row["kind"] == "内部追问"], root)
+    book.save(path)
