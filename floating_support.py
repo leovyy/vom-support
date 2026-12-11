@@ -268,7 +268,9 @@ class FloatingBall:
 
     def drop(self, event):
         self.press = None
-        if not self.dragged:
+        # 松手立即退出拖动状态，正常恢复等待中的群绑定和后台轮询。
+        was_dragged, self.dragged = self.dragged, False
+        if not was_dragged:
             self.show_panel()
             return
         if self.binding:
