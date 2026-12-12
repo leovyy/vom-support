@@ -195,8 +195,15 @@ internal sealed class PortableUpdate(string app, string runtime)
                 try { Directory.Move(stage, app); }
                 catch { Directory.Move(previous, app); throw; }
                 update.Status(next, $"已更新至 {item.Tag}");
-                File.Delete(update.Metadata);
-                File.Delete(update.Package);
+                try
+                {
+                    File.Delete(update.Metadata);
+                    File.Delete(update.Package);
+                }
+                catch (IOException)
+                {
+                    // 更新已经生效；缓存清理失败不能反向覆盖“已更新”状态。
+                }
                 var restart = Path.Combine(update.cache, "restart.request");
                 if (File.Exists(restart))
                 {
