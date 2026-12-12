@@ -9,7 +9,7 @@ import sqlite3
 from uuid import uuid4
 
 from PIL import Image
-from support_workbook import LAYOUT_VERSION, write_workbook
+from support_workbook import LAYOUT_VERSION, write_bug_workbook, write_workbook
 
 
 EVIDENCE_ID = re.compile(r"^[0-9a-f]{12}(?:-(?:desk|sent)-[0-9a-f]{8})?$")
@@ -31,22 +31,56 @@ class AnswerRecord:
     step_revision: int = 0
 
 
+@dataclass(frozen=True)
+class BugRecord:
+    case: str
+    group: str
+    people: str
+    question: str
+    cause: str
+    sources: str
+    version: str
+    reproduction: str
+    status: str
+    priority: str
+    writer: str
+    timestamp: float
+    reply: str = ""
+
+
 class SupportArchive:
     def __init__(self, root):
         self.root = Path(root)
         self.path = self.root / "魔之谷客服问答.xlsx"
         self.preview = self.root / "魔之谷客服问答（新排版）.xlsx"
+        self.bug_path = self.root / "魔之谷源码问题待修复.xlsx"
+        self.bug_preview = self.root / "魔之谷源码问题待修复（新排版）.xlsx"
         self.layout_marker = self.root / ".excel-layout"
+        self.bug_marker = self.root / ".bug-layout"
         self.shots = self.root / "聊天截图"
         self.database = self.root / "qa.sqlite3"
         try:
             self.dirty = self.layout_marker.read_text(encoding="utf8").strip() != LAYOUT_VERSION
         except OSError:
             self.dirty = True
+        self.bug_dirty = True
 
     @property
     def open_path(self):
         return self.preview if self.dirty and self.preview.is_file() else self.path
+
+    @property
+    def open_bug_path(self):
+        return self.bug_preview if self.bug_dirty and self.bug_preview.is_file() else self.bug_path
+
+    def write_bug(self, row):
+        if not EVIDENCE_ID.fullmatch(row.case):
+            raise ValueError("问题编号无效")
+        with sqlite3.connect(self.database) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS bugs (case_id TEXT PRIMARY KEY, timestamp REAL, entry TEXT)")
+            db.execute("INSERT OR REPLACE INTO bugs VALUES(?,?,?)",
+                       (row.case, row.timestamp, json.dumps(asdict(row), ensure_ascii=False)))
+        self.bug_dirty = True
 
     def write(self, row, captures=()):
         if not EVIDENCE_ID.fullmatch(row.case) or row.revision < 1:
@@ -106,6 +140,36 @@ class SupportArchive:
                 return False
             self.layout_marker.write_text(LAYOUT_VERSION, encoding="utf8")
             self.dirty = False
+            return True
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def flush_bugs(self):
+        if not self.bug_dirty and self.bug_path.is_file():
+            return True
+        if not self.database.is_file():
+            return True
+        try:
+            with sqlite3.connect(self.database) as db:
+                rows = [json.loads(row[0]) for row in db.execute("SELECT entry FROM bugs ORDER BY timestamp DESC")]
+        except sqlite3.OperationalError:
+            return True
+        root = self.root
+        root.mkdir(parents=True, exist_ok=True)
+        temporary = root / (uuid4().hex + ".xlsx")
+        try:
+            write_bug_workbook(temporary, rows)
+            try:
+                temporary.replace(self.bug_path)
+            except PermissionError:
+                try:
+                    temporary.replace(self.bug_preview)
+                except PermissionError:
+                    pass
+                self.bug_dirty = True
+                return False
+            self.bug_marker.write_text("1", encoding="utf8")
+            self.bug_dirty = False
             return True
         finally:
             temporary.unlink(missing_ok=True)

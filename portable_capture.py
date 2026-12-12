@@ -70,14 +70,20 @@ class ChatScreen:
             self.kernel.CloseHandle(process)
         return None
 
-    def _candidates(self, titles):
+    def _candidates(self, titles, title_match=None):
         callback = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
         enum = bind(self.u, "EnumWindows", w.BOOL, callback, w.LPARAM)
         matches = []
 
         @callback
         def collect(hwnd, _):
-            if pid := self._identity(hwnd, titles):
+            exact = titles
+            if title_match is not None:
+                caption = c.create_unicode_buffer(512)
+                if not self.u.GetWindowTextW(hwnd, caption, len(caption)) or not title_match(caption.value):
+                    return True
+                exact = (caption.value,)
+            if pid := self._identity(hwnd, exact):
                 matches.append((hwnd, pid))
             return True
 
@@ -224,3 +230,11 @@ def recognize_lines(image):
     boxes = result.boxes if result.boxes is not None else ()
     return [(text, (int(box[:, 0].min()), int(box[:, 1].min()), int(box[:, 0].max()), int(box[:, 1].max())))
             for text, box in zip(result.txts or (), boxes)]
+
+
+def recognize_nickname(image):
+    # 昵称截框是一行文字，直接走发布包识别器并保留置信度供身份确认。
+    result = engine()(np.asarray(image.convert("RGB"))[:, :, ::-1].copy(), use_det=False, use_cls=False, use_rec=True)
+    if not result.txts or result.scores is None or len(result.scores) != 1:
+        return "", 0.0
+    return result.txts[0], float(result.scores[0])

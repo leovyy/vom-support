@@ -20,17 +20,22 @@ from uuid import uuid4
 from PIL import Image, ImageTk
 
 from floating_capture import MAIN_TITLES, Timeline, WindowProbe, title_key
+from chat_panel import open_chat
+from faq_cache import FAQCache
 from desktop_activation import watch_activation
 from desktop_alpha import FloatingAlpha
 from floating_motion import animate, animations_enabled, ease_out, keyed_sprite
+from agent_learning import record_turn, pending_path
+from agent_library import ensure as ensure_library, open_folder, review_tools, status as library_status
 from model_settings import apply_settings, read_settings, runtime_path
 from model_settings_panel import ModelSettingsPanel
 from player_knowledge import PlayerKnowledge
-from support_archive import AnswerRecord, SupportArchive
+from support_archive import AnswerRecord, BugRecord, SupportArchive
 from support_panel import DraftPanel
 from support_harness import post, run_harness
 from support_dock import DragHalo
 from support_visual import TINTS, ball_image
+from tray_icon import TrayIcon
 
 
 COLORS = {"paper": "#fbfaf5", "ink": "#172d27", "muted": "#3f5a51",
@@ -40,12 +45,14 @@ MASK = "#ff00ff"
 VISUALS = Path(__file__).resolve().with_name("visuals")
 MOTION = {"capture": 216, "release": 190, "popup": 183, "update": 230}
 
-def request_draft(endpoint, token, name, update, previous="", knowledge=None):
+def request_draft(endpoint, token, name, update, previous="", knowledge=None, faq=None):
     payload = {"group": name, "lines": update.lines, "agentResearch": True}
     first = update.root_index == len(update.lines) - 1
     text = update.case.original.text
     usable = first and not update.case.original.uncertain and not update.case.original.alternate
     if knowledge and usable and (hit := knowledge.hit(text)):
+        return {**hit, "people": update.case.people(), "context": {"question": text, **hit}}
+    if faq and usable and (hit := faq.hit(text)):
         return {**hit, "people": update.case.people(), "context": {"question": text, **hit}}
     if not first:
         payload.update(rootIndex=update.root_index, previousDraft=previous)
@@ -54,6 +61,10 @@ def request_draft(endpoint, token, name, update, previous="", knowledge=None):
     if knowledge and usable:
         question["knowledgeLookupTerms"] = knowledge.hints(text)
     result = run_harness(question, endpoint, token, runtime_path())
+    try:
+        pending = record_turn(runtime_path(), str(question.get("question") or ""), result, question)
+    except OSError:
+        pending = 0
     if knowledge and usable:
         result["cacheValidatedScope"] = question.get("automaticCheck") == "PlayerBuffDuration" and bool(result.get("sources"))
         try:
@@ -63,7 +74,8 @@ def request_draft(endpoint, token, name, update, previous="", knowledge=None):
     return {**result, "supplement": question.get("latestSupplement", ""),
             "context": question, "people": update.case.people(),
             "ocrAmbiguous": question.get("ocrAmbiguous", False),
-            "ocrAlternate": question.get("ocrLatestAlternate") or question.get("ocrOriginalAlternate") or ""}
+            "ocrAlternate": question.get("ocrLatestAlternate") or question.get("ocrOriginalAlternate") or "",
+            "pendingUpdates": pending}
 
 
 def ask_draft(endpoint, token, context, history, question):
@@ -78,6 +90,10 @@ def review_knowledge(endpoint, token, point):
     question = post(endpoint, token, "/desktop/draft", payload)
     question["knowledgeReview"] = True
     result = run_harness(question, endpoint, token, runtime_path())
+    try:
+        record_turn(runtime_path(), str(question.get("question") or ""), result, question)
+    except OSError:
+        pass
     result["cacheValidatedScope"] = question.get("automaticCheck") == "PlayerBuffDuration" and bool(result.get("sources"))
     return result
 
@@ -92,6 +108,9 @@ class DraftCard:
     chat_busy: bool = False
     revision: int = 0
     project_generation: int = 0
+    created_at: float = field(default_factory=time.monotonic)
+    answered_at: float = 0.0
+    reminded: bool = False
 
 
 class FloatingBall:
@@ -108,10 +127,16 @@ class FloatingBall:
         self.review_busy = False
         self.knowledge_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="support-knowledge")
         self.review_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="knowledge-review")
+        self.library_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agent-library-review")
+        self.library_review_version = ""
         self.project_changing = False
         self.project_generation = 0
         self.settings_dialog = None
         self.archive = SupportArchive(runtime_path() / "客服归档")
+        try:
+            ensure_library(runtime_path())
+        except (OSError, IndexError):
+            pass
         self.archive_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="support-archive")
         self.chat_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="support-chat")
         # 模型检查独立执行，不占用草稿、内部追问与截图线程。
@@ -131,6 +156,9 @@ class FloatingBall:
         self.record_checkpoints = os.environ.get("VOM_FLOAT_TRACE") == "1"
         self.events = Queue()
         self.alerts = deque(maxlen=30)
+        self.security_alerts = deque(maxlen=50)
+        self.security_toast = None
+        self.timeout_toast = None
         self.cards = OrderedDict()
         self.unread_updates = OrderedDict()
         self.pending = OrderedDict()
@@ -138,6 +166,8 @@ class FloatingBall:
         self.capture_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="group-capture")
         self.reply_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="support-draft")
         self.panel = None
+        self.chat_panel = None
+        self.tray = None
         self.view = None
         self.displayed_card = None
         self.scanning = self.generating = self.binding = self.closed = False
@@ -178,8 +208,12 @@ class FloatingBall:
         self.canvas.bind("<Button-3>", self.menu)
         self.status = "拖到微信群开始读取，再拖到同一群停止。"
         root.after(150, self.drain)
+        root.after(500, self.ensure_ball)
         root.after(850, self.poll)
         root.after(500, self.flush_archive)
+        root.after(30000, self.check_unanswered)
+        self.library_review_notified = False
+        root.after(600000, self.check_library)
         if knowledge and project:
             root.after(3500, self.poll_knowledge)
         self.record("ready", mode=os.environ.get("VOM_SUPPORT_HARNESS", "api"))
@@ -206,6 +240,34 @@ class FloatingBall:
 
     def status_line(self):
         return "\n".join(part for part in (self.status, self.knowledge_notice) if part)
+
+    def check_library(self):
+        """线上包版本变化时提示复核工具库和知识库，不自动提交任何内容。"""
+        try:
+            state = library_status(runtime_path())
+        except (OSError, ValueError, TypeError):
+            state = {}
+        if state.get("reviewRequired") and not self.library_review_notified:
+            self.library_review_notified = True
+            reason = state.get("reviewReason") or "线上包版本变化，资料库需要复核。"
+            self.set_status("线上包版本变化 · 工具库/知识库待复核")
+            if self.tray:
+                self.tray.notify("Agent 资料库需要复核", reason + "\n右键悬浮球 → 打开工具库/知识库。")
+        version = str(state.get("onlineVersion") or "")
+        if (state.get("reviewRequired") and version and version != self.library_review_version
+                and getattr(self, "endpoint", "")):
+            self.library_review_version = version
+
+            def work():
+                try:
+                    report = review_tools(self.endpoint, self.token, runtime_path())
+                    self.events.put(("library-review", report))
+                except (OSError, ValueError, TypeError):
+                    pass
+
+            self.library_pool.submit(work)
+        if not self.closed:
+            self.root.after(600000, self.check_library)
 
     def poll_knowledge(self):
         if self.closed:
@@ -266,6 +328,16 @@ class FloatingBall:
 
     def base_ball(self):
         self.paint_orb(self.ball_mode, self.ball_diameter)
+
+    def ensure_ball(self):
+        # Tk 首次映射、DPI 变化或 DWM 重排后，分层窗口可能被清空成透明。
+        # 定期重提交当前帧，保证悬浮球不会只剩一个能点却看不见的窗口。
+        if self.closed:
+            return
+        if self.root.winfo_ismapped() and self.ball_alpha.working:
+            self.presented_orb = None
+            self.base_ball()
+        self.root.after(1500, self.ensure_ball)
 
     def paint_orb(self, state, size):
         dot = TINTS[state][0] if state in TINTS else (
@@ -369,6 +441,13 @@ class FloatingBall:
         user.GetAncestor.restype = wintypes.HWND
         user.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
                                       ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        # 至少留 24 像素在虚拟屏幕内，避免拖到边缘后完全看不见。
+        left, top = user.GetSystemMetrics(76), user.GetSystemMetrics(77)
+        right, bottom = left + user.GetSystemMetrics(78), top + user.GetSystemMetrics(79)
+        width = window.winfo_width() if window.winfo_width() > 1 else 72
+        height = window.winfo_height() if window.winfo_height() > 1 else 72
+        x = max(left - width + 24, min(int(x), right - 24))
+        y = max(top - height + 24, min(int(y), bottom - 24))
         handle = user.GetAncestor(window.winfo_id(), 2)
         user.SetWindowPos(handle, None, int(x), int(y), 0, 0, 0x0015)
 
@@ -486,10 +565,10 @@ class FloatingBall:
                 self.probe.screen.keep_captures({group.hwnd for _, (group, _) in bindings})
                 for key, (group, timeline) in bindings:
                     try:
-                        current, messages, latest = self.probe.read_bound(group)
-                        rows.append((key, timeline, current, messages, latest, ""))
+                        current, messages, latest, source = self.probe.read_bound(group)
+                        rows.append((key, timeline, current, messages, latest, source, ""))
                     except (RuntimeError, OSError, ValueError) as error:
-                        rows.append((key, timeline, group, [], False, str(error)))
+                        rows.append((key, timeline, group, [], False, "", str(error)))
                 self.events.put(("capture", rows))
 
             self.capture_pool.submit(work)
@@ -500,7 +579,8 @@ class FloatingBall:
         waiting = None
         read = 0
         browsing = 0
-        for key, timeline, group, messages, latest, error in results:
+        minimized = 0
+        for key, timeline, group, messages, latest, source, error in results:
             current = self.groups.get(key)
             if not current or current[1] is not timeline:
                 continue
@@ -518,19 +598,29 @@ class FloatingBall:
             if key in self.capture_paused:
                 self.capture_paused.discard(key)
                 self.record("capture_resumed", latest=latest)
+            # 窗口如果从历史页最小化，等待用户回到最新页再恢复实时提示。
+            if source == "ocr":
+                timeline.last_visible_latest = latest
+            else:
+                latest &= timeline.last_visible_latest
             read += 1
             browsing += int(not latest)
-            was_ready = timeline.previous is not None
-            jobs = timeline.ingest(messages, latest)
+            minimized += int(source == "uia")
+            was_ready = timeline.previous is not None and timeline.source == source
+            jobs = timeline.ingest(messages, latest, source)
             for sent in timeline.posted:
                 self.observe_reply(key, sent)
+            for alert in timeline.security_alerts:
+                self.raise_security_alert(key, group.name, alert)
             if not was_ready and timeline.previous is not None:
-                self.record("live_ready", visible=len(messages))
+                self.record("live_ready", visible=len(messages), source=source)
             if timeline.new_text_count:
-                self.record("new_text", count=timeline.new_text_count, candidates=len(jobs))
+                self.record("new_text", count=timeline.new_text_count, candidates=len(jobs), source=source)
+            if timeline.unverified_followups:
+                self.record("followup_held", count=timeline.unverified_followups, source=source)
             for job in jobs:
                 self.record("captured_feedback", case=job.case.id, revision=job.revision,
-                            same_sender=job.followup, ocr_review=bool(job.lines[-1].get("ocrUncertain")))
+                            same_sender=job.followup, source=source, ocr_review=bool(job.lines[-1].get("ocrUncertain")))
                 # 同一草稿有多条待处理补充时只送最新版本，排队位置保持不变。
                 self.pending[key, job.case.id] = (timeline, group.name, job)
                 if len(self.pending) > 50:
@@ -538,7 +628,12 @@ class FloatingBall:
         if browsing and browsing == read and not waiting:
             self.set_status("正在读历史页 · 回到群聊最新消息后开始实时提示")
         elif read:
-            self.set_status(f"{read} 个群读取中" + (f" · {len(self.groups) - read} 个等待窗口" if waiting else ""))
+            status = f"{read} 个群读取中"
+            if minimized:
+                status += f" · {minimized} 个群最小化，读取文字"
+            if waiting:
+                status += f" · {len(self.groups) - read} 个等待窗口"
+            self.set_status(status)
         elif waiting:
             self.set_status(waiting)
         self.next_reply()
@@ -581,6 +676,14 @@ class FloatingBall:
         if archive:
             shots = [update.case.original.evidence, *(part.evidence for part in update.case.supplements)]
             self.archive_answer(update.case.id, update.revision, name, result, shots)
+        pending = int(result.get("pendingUpdates") or 0)
+        if pending and self.tray:
+            self.tray.notify("Agent 有新的更新候选",
+                             f"已记录 {pending} 条判断或待升级工具。右键托盘 → Agent 更新候选 查看。")
+        try:
+            ensure_library(runtime_path())
+        except (OSError, IndexError):
+            pass
         if result.get("modelCompleted"):
             update.case.expect_detail(result.get("reply", ""))
         fields = dict(case=update.case.id, revision=update.revision, model=bool(result.get("modelCompleted")),
@@ -700,6 +803,12 @@ class FloatingBall:
                     self.finish_chat(*content)
                 elif kind == "archive-flush":
                     self.archive_busy = False
+                elif kind == "library-review":
+                    tools = content.get("tools", {}) if isinstance(content, dict) else {}
+                    ok = sum(1 for item in tools.values() if item.get("ok"))
+                    if self.tray:
+                        self.tray.notify("Agent 工具库复核完成",
+                                         f"{content.get('version', '当前版本')}：{ok}/{len(tools)} 个工具重跑成功。\n右键 → 打开工具库查看。")
                 elif kind == "knowledge-status":
                     self.knowledge_notice = content.headline
                     self.knowledge_unread |= content.changed
@@ -860,7 +969,10 @@ class FloatingBall:
         writer = {"codex": "Codex（登录）", "api": "API Agent", "mcp": "MCP Agent", "knowledge": "知识库"}.get(mode, "客服助手")
         release = (result.get("reproduction") or {}).get("playerRelease") or (result.get("version", "") if result.get("knowledgeHit") else "")
         context = result.get("context") or {}
-        version = release or ("玩家版本待核 · 本机 " + context["playerRelease"] if context.get("playerRelease") else "玩家版本待核")
+        # 没有可装载玩家包时仍记录本机线上包版本，避免台账只写“玩家版本待核”。
+        online = re.search(r"本机 Online/Server 包为 ([^，]+)", context.get("version", ""))
+        version = release or (f"本机 {online.group(1)} · 线上待核" if online else
+                              ("玩家版本待核 · 本机 " + context["playerRelease"] if context.get("playerRelease") else "玩家版本待核"))
         question = result.get("question", "")
         if result.get("supplement"):
             question += "\n补充  " + result["supplement"]
@@ -868,10 +980,23 @@ class FloatingBall:
             writer = "本机微信账号"
         elif not result.get("modelCompleted"):
             writer = "待人工核对"
+        # 模型未完成时不把兜底提示写进“客服答复”，避免台账里出现看似可发送的假答复。
+        answer = result.get("reply", "") if (result.get("modelCompleted") or kind == "已观察群回复") else ""
         entry = AnswerRecord(case, revision, group, "、".join(result.get("people") or ["昵称待核对"]),
-                             question, result.get("reply", ""), writer, version, kind, time.time(),
+                             question, answer, writer, version, kind, time.time(),
                              step_revision=result.get("archiveRevision", 0))
         self.archive_pool.submit(self.archive.write, entry, tuple(captures))
+        # 模型判定为疑似源码缺陷时单独进“待修复”表，不复用问答表，避免客服答复和历史混在一起。
+        if kind == "草稿" and result.get("kind") == "investigate":
+            text = question + "\n" + str(result.get("note", ""))
+            priority = "高" if re.search(r"闪退|掉线|无法登录|进不去|充值|回档|丢失|复制|刷|封号", text) else "中"
+            bug = BugRecord(
+                case=case, group=group, people="、".join(result.get("people") or ["昵称待核对"]),
+                question=question, cause=str(result.get("note", "")),
+                sources="、".join(str(item) for item in result.get("sources", [])),
+                version=version, reproduction=str((result.get("reproduction") or {}).get("state", "未运行")),
+                status="待确认", priority=priority, writer=writer, timestamp=time.time(), reply=answer)
+            self.archive_pool.submit(self.archive.write_bug, bug)
         self.flush_archive(schedule=False)
 
     def flush_archive(self, schedule=True):
@@ -881,6 +1006,7 @@ class FloatingBall:
             def work():
                 try:
                     self.archive.flush()
+                    self.archive.flush_bugs()
                 finally:
                     self.events.put(("archive-flush", None))
 
@@ -895,12 +1021,86 @@ class FloatingBall:
             if self.displayed_card:
                 self.copied.append((time.monotonic(), self.displayed_card, dict(self.displayed_card.result)))
 
+    def group_rect(self, group_key):
+        current = self.groups.get(group_key)
+        if not current or not getattr(current[0], "hwnd", 0):
+            return None
+        rect = wintypes.RECT()
+        if not ctypes.windll.user32.GetWindowRect(current[0].hwnd, ctypes.byref(rect)):
+            return None
+        if rect.right - rect.left < 200 or rect.bottom - rect.top < 160:
+            return None
+        return rect.left, rect.top, rect.right, rect.bottom
+
+    def raise_security_alert(self, group_key, group_name, alert):
+        """广告/诈骗只提醒人工，不进入客服答复队列。"""
+        kind = alert.get("kind", "ad")
+        label = "疑似诈骗" if kind == "scam" else "疑似广告"
+        text = str(alert.get("text", "")).strip()
+        self.security_alerts.appendleft({**alert, "groupName": group_name, "at": time.time()})
+        self.set_status(f"{group_name}：{label}，请人工核实：{text[:36]}")
+        rect = self.group_rect(group_key)
+        if rect:
+            self.halo.alert(rect, kind, f"{label} · 请核实")
+        self.show_security_toast(label, group_name, text, kind)
+        if self.tray:
+            self.tray.notify(f"{group_name} · {label}",
+                             f"{text[:90]}\n已跳过自动草稿，请人工核实后再处理。")
+
+    def show_security_toast(self, label, group_name, text, kind):
+        if self.security_toast and self.security_toast.winfo_exists():
+            self.security_toast.destroy()
+        background = "#3d1717" if kind == "scam" else "#281c3c"
+        accent = "#ff6b6b" if kind == "scam" else "#c79cff"
+        toast = tk.Toplevel(self.root)
+        self.security_toast = toast
+        toast.overrideredirect(True)
+        toast.attributes("-topmost", True)
+        frame = tk.Frame(toast, bg=background, highlightbackground=accent, highlightthickness=2)
+        frame.pack(fill="both", expand=True)
+        tk.Label(frame, text=f"{label} · {group_name}", bg=background, fg=accent,
+                 font=("Microsoft YaHei UI", 10, "bold"), anchor="w").pack(fill="x", padx=12, pady=(8, 2))
+        tk.Label(frame, text=text[:160] or "请打开群聊核实内容", bg=background, fg="#f4eee8",
+                 font=("Microsoft YaHei UI", 9), justify="left", wraplength=340, anchor="w").pack(fill="x", padx=12)
+        tk.Label(frame, text="广告/诈骗不会自动生成客服答复，请人工判断。", bg=background, fg="#cdbcbc",
+                 font=("Microsoft YaHei UI", 8), anchor="w").pack(fill="x", padx=12, pady=(2, 8))
+        toast.update_idletasks()
+        width, height = toast.winfo_width(), toast.winfo_height()
+        x = max(12, self.root.winfo_screenwidth() - width - 22)
+        y = max(12, self.root.winfo_screenheight() - height - 88)
+        toast.geometry(f"+{x}+{y}")
+        toast.after(9000, lambda: toast.destroy() if toast.winfo_exists() else None)
+
+    def check_unanswered(self):
+        """草稿生成后 6 分钟没有看到本群客服回复，提醒人工接手。"""
+        now = time.monotonic()
+        for card in reversed(list(self.cards.values())):
+            if card.answered_at or card.reminded:
+                continue
+            if now - card.created_at < 360:
+                continue
+            card.reminded = True
+            question = str(card.result.get("question") or card.result.get("reply") or "玩家问题")
+            self.set_status(f"{card.name}：6 分钟未回复，请人工接手")
+            rect = self.group_rect(card.group_key)
+            if rect:
+                self.halo.alert(rect, "timeout", "6 分钟未回复 · 请接手")
+            if self.tray:
+                self.tray.notify(f"{card.name} · 6 分钟未回复",
+                                 f"{question[:80]}\n草稿可能已生成但未发出，请人工接手。")
+        self.root.after(30000, self.check_unanswered)
+
     def observe_reply(self, group_key, message):
         # 剪贴板动作本身不能当作已发。只在同一群看见新的本人气泡且正文一致，才单独登记。
         clean_reply = lambda value: re.sub(r"[\W_]+", "", value)
         observed = clean_reply(message.text)
         if len(observed) < 2:
             return
+        # 本群出现新的客服发言，视为已有人接手，停止该群最早未回复卡片的倒计时。
+        for card in reversed(list(self.cards.values())):
+            if card.group_key == group_key and not card.answered_at:
+                card.answered_at = time.monotonic()
+                break
         for item in reversed(self.copied):
             copied_at, card, snapshot = item
             if time.monotonic() - copied_at > 600:
@@ -922,6 +1122,13 @@ class FloatingBall:
             menu.add_command(label="查看最近草稿", command=lambda: self.show_panel(recent=True))
         if self.archive.open_path.is_file():
             menu.add_command(label="打开问答 Excel", command=lambda: os.startfile(self.archive.open_path))
+        if self.archive.open_bug_path.is_file():
+            menu.add_command(label="打开源码问题待修复", command=lambda: os.startfile(self.archive.open_bug_path))
+        menu.add_separator()
+        menu.add_command(label="打开工具库", command=lambda: open_folder("tools"))
+        menu.add_command(label="打开知识库", command=lambda: open_folder("knowledge"))
+        menu.add_command(label="打开 Agent 更新候选", command=lambda: open_folder("updates"))
+        menu.add_separator()
         menu.add_command(label="设置", command=self.model_settings)
         if os.environ.get("VOM_FLOAT_UPDATES"):
             menu.add_command(label="应用更新", command=self.update_dialog)
@@ -971,6 +1178,24 @@ class FloatingBall:
             dialog.after(700, refresh)
 
         refresh()
+
+    def open_chat(self):
+        if self.chat_panel and self.chat_panel.win.winfo_exists():
+            self.chat_panel.win.lift()
+            self.chat_panel.win.focus_force()
+            return
+        self.chat_panel = open_chat(self.root, runtime_path(), self.endpoint, self.token,
+                                    self.model_settings)
+
+    def open_updates(self):
+        path = pending_path(runtime_path())
+        if not path.is_file():
+            messagebox.showinfo("Agent 更新候选", "还没有需要沉淀的判断或待升级工具。", parent=self.root)
+            return
+        try:
+            os.startfile(path)
+        except OSError as error:
+            messagebox.showerror("打不开更新候选", str(error), parent=self.root)
 
     def model_settings(self):
         if self.settings_dialog and self.settings_dialog.winfo_exists():
@@ -1068,8 +1293,29 @@ class FloatingBall:
         if self.panel and self.panel.winfo_exists():
             self.show_panel()
 
+    def show_ball(self):
+        # 托盘唤回：从隐藏状态恢复置顶球，并重新提交透明图层。
+        self.root.deiconify()
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self.presented_orb = None
+        self.root.after(40, self.base_ball)
+        self.root.after(120, self.ensure_ball)
+
+    def hide_ball(self):
+        self.root.withdraw()
+
+    def toggle_ball(self):
+        if self.root.winfo_ismapped():
+            self.hide_ball()
+        else:
+            self.show_ball()
+
     def close(self):
         self.closed = True
+        if self.tray:
+            self.tray.close()
+            self.tray = None
         self.save_bindings()
         self.capture_pool.shutdown(wait=False, cancel_futures=True)
         self.reply_pool.shutdown(wait=False, cancel_futures=True)
@@ -1077,6 +1323,7 @@ class FloatingBall:
         self.connection_pool.shutdown(wait=False, cancel_futures=True)
         self.knowledge_pool.shutdown(wait=False, cancel_futures=True)
         self.review_pool.shutdown(wait=False, cancel_futures=True)
+        self.library_pool.shutdown(wait=False, cancel_futures=True)
         self.archive_pool.shutdown(wait=False, cancel_futures=False)
         self.halo.close()
         self.ball_alpha.surface.close()
@@ -1118,11 +1365,17 @@ def main():
     root = tk.Tk()
     endpoint = f"http://127.0.0.1:{args.port}"
     knowledge = PlayerKnowledge(runtime_path())
-    ball = FloatingBall(root, probe, lambda name, update, previous: request_draft(endpoint, token, name, update, previous, knowledge),
+    faq = FAQCache(runtime_path())
+    ball = FloatingBall(root, probe, lambda name, update, previous: request_draft(endpoint, token, name, update, previous, knowledge, faq),
                         lambda job: post(endpoint, token, "/desktop/reproduce/status", {"jobId": job}, timeout=3),
                         lambda context, history, question: ask_draft(endpoint, token, context, history, question),
                         lambda path: post(endpoint, token, "/desktop/project", {"root": path}, timeout=6),
                         knowledge, lambda point: review_knowledge(endpoint, token, point))
+    ball.endpoint, ball.token = endpoint, token
+    ball.tray = TrayIcon(root, VISUALS / "orb-jade.png", runtime_path(),
+                         ball.show_ball, ball.hide_ball, ball.toggle_ball,
+                         ball.show_panel, ball.model_settings, ball.close,
+                         ball.open_chat, ball.open_updates)
     root.protocol("WM_DELETE_WINDOW", ball.close)
     watch_activation(root, ball)
     resume = os.environ.pop("VOM_FLOAT_RESUME_GROUP", "")

@@ -38,6 +38,8 @@ _update = _api(user, "UpdateLayeredWindow", w.BOOL, w.HWND, w.HDC, ctypes.POINTE
 _new_window = _api(user, "CreateWindowExW", w.HWND, w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD,
                    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, w.HWND, w.HMENU, w.HINSTANCE, VOID)
 _show = _api(user, "ShowWindow", w.BOOL, w.HWND, ctypes.c_int)
+_set_window_pos = _api(user, "SetWindowPos", w.BOOL, w.HWND, w.HWND, ctypes.c_int, ctypes.c_int,
+                       ctypes.c_int, ctypes.c_int, w.UINT)
 _destroy = _api(user, "DestroyWindow", w.BOOL, w.HWND)
 _new_dc = _api(gdi, "CreateCompatibleDC", w.HDC, w.HDC)
 _new_bitmap = _api(gdi, "CreateDIBSection", w.HBITMAP, w.HDC, ctypes.POINTER(BitmapHeader), w.UINT,
@@ -117,6 +119,9 @@ class FloatingAlpha:
             style = _get_style(hwnd, -20)
             _set_style(hwnd, -20, style & ~LAYERED)
             _set_style(hwnd, -20, style | LAYERED)
+            # WS_EX_LAYERED 在窗口已显示后切换时，必须让窗口重新计算框架，
+            # 否则 UpdateLayeredWindow 会返回成功但屏幕仍是透明/空白。
+            _set_window_pos(hwnd, w.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0020)
             self.hwnd = hwnd
         if self.surface.apply(hwnd, image):
             return True

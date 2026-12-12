@@ -77,10 +77,17 @@ class ModelSettingsPanel:
         self.fields = ttk.Frame(body)
         self.fields.pack(fill="x")
         self.api_fields = ttk.Frame(self.fields)
+        presets = ttk.Frame(self.api_fields)
+        presets.pack(fill="x", pady=(0, 4))
+        ttk.Label(presets, text="常用服务").pack(side="left")
+        ttk.Button(presets, text="豆包 · 火山方舟", command=self.use_ark).pack(side="left", padx=(8, 0))
+        ttk.Button(presets, text="DeepSeek", command=self.use_deepseek).pack(side="left", padx=(6, 0))
         self.url_entry = self.entry(self.api_fields, "API 根地址", self.url)
         self.key_entry = self.entry(self.api_fields, "API 密钥", self.key, show="•")
         tooltip(self.url_entry, "填写服务商的 API 根地址。使用 OpenAI 兼容网关时保留要求的 /v1 路径。")
         tooltip(self.key_entry, "密钥由 Windows 本机加密保存。验证时仅发给填写的 API 服务。")
+        ttk.Label(self.api_fields, wraplength=400, foreground="#42564e",
+                  text="豆包：根地址 https://ark.cn-beijing.volces.com/api/v3，模型填推理接入点 ID（ep-...）或模型名。").pack(anchor="w", pady=(4, 0))
 
         self.model_fields = ttk.Frame(self.fields)
         ttk.Label(self.model_fields, text="模型").pack(anchor="w", pady=(6, 3))
@@ -106,6 +113,14 @@ class ModelSettingsPanel:
         for variable in (self.url, self.api_model, self.codex_model, self.key):
             variable.trace_add("write", self.edited)
         self.switch_mode()
+
+    def use_ark(self):
+        self.url.set("https://ark.cn-beijing.volces.com/api/v3")
+        self.set_feedback("已填方舟根地址。模型填推理接入点 ID（ep-...）或 doubao 模型名，密钥填 ARK_API_KEY。")
+
+    def use_deepseek(self):
+        self.url.set("https://api.deepseek.com")
+        self.set_feedback("已填 DeepSeek 根地址。工作对话建议 deepseek-v4-pro（会返回思考过程），追求速度用 deepseek-flash。")
 
     @staticmethod
     def entry(parent, title, variable, **options):

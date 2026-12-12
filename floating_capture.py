@@ -34,6 +34,51 @@ CONTINUES = re.compile(r"^(?:(?:我(?:再)?|另外|再)?补充|忘了说|我(?:�
 DETAIL = re.compile(r"^(?:(?:[0-9一二三四五六七八九十]{1,5}(?:区|服|线)|(?:PC|安卓|iOS|Windows|手机)端?)(?:$|[，。！,\s])|(?:客户端版本|区服|角色等级|报错码|错误码|时间|步骤)[：:])", re.I)
 LEADING_MENTION = re.compile(r"^(?:@[^\s，,:：]+[\s，,:：]+)+")
 QUOTED = re.compile(r"^(?:[>＞]|转发(?:的聊天记录)?[:：]|群公告[:：])")
+# 客服同事的提交/修复/更新通知不是玩家问题，不能因为带“bug”就触发答复卡。
+SERVICE_NOTE = re.compile(
+    r"^(?:(?:已(?:经)?|刚刚)?(?:提交|反馈|记录|上报|转交)(?:给)?(?:技术|开发|官方|策划|后台)"
+    r"|(?:已经?|刚刚)?(?:提交|反馈)(?:了)?(?:bug|问题)"
+    r"|(?:会|将)(?:尽快|第一时间|后续)?(?:修复|处理|更新|优化)"
+    r"|(?:请|可以|记得)?关注(?:一下)?(?:后续|之后|的)?(?:更新|公告|日志|版本)"
+    r"|(?:技术|开发|官方|策划|后台)(?:正在|已经|已)?(?:排查|修复|处理|核实)"
+    r"|(?:该|这个|此)?(?:问题|bug|BUG)(?:已|已经)?(?:修复|记录|提交|反馈)"
+    r"|感谢(?:你的|您的)?(?:反馈|理解|耐心))")
+# 群里有多个客服账号时，按昵称识别同事的发言，避免把同事的答复当成玩家提问。
+STAFF_NAME = re.compile(r"客服|小助手|官方|管理|GM|苏糖|WeeeSong|值班|接待", re.I)
+# 公安部刑侦局《2026版防范电信网络诈骗宣传手册》的十类高发手法，做成组合特征，避免只凭“充值”误报。
+SCAM_GROUPS = (
+    ("刷单返利", re.compile(r"刷单|返利|垫付|做任务|佣金|日赚|兼职.{0,8}(?:赚|佣金)|点赞.{0,8}(?:赚|佣金)")),
+    ("投资理财", re.compile(r"稳赚|内幕|高额回报|投资导师|带单|荐股|博彩|洗码|彩票")),
+    ("冒充客服", re.compile(r"(?:退款|理赔|退换).{0,24}(?:银行卡|验证码|屏幕共享)|(?:客服|物流).{0,24}(?:退款|理赔).{0,24}(?:验证码|银行卡)")),
+    ("冒充公检法", re.compile(r"安全账户|公检法|涉嫌.{0,12}(?:洗钱|犯罪)|通缉令")),
+    ("贷款征信", re.compile(r"无抵押|免征信|放款快|保证金|解冻费|刷流水")),
+    ("游戏交易", re.compile(r"(?:低价|折扣|代充|代练|账号买卖|装备交易|私下交易|平台外).{0,24}(?:转账|付款|押金|保证金|解冻)|(?:先付款|先交.{0,8}(?:押金|保证金)).{0,24}(?:装备|账号|充值)")),
+    ("婚恋交友", re.compile(r"(?:网恋|交友|恋人|对象).{0,24}(?:投资|转账|平台)|(?:投资|转账).{0,24}(?:网恋|交友)")),
+    ("冒充熟人", re.compile(r"(?:领导|熟人|亲戚|朋友).{0,24}(?:转账|借钱|汇款)|(?:转账|借钱|汇款).{0,24}(?:领导|熟人)")),
+    ("机票退改签", re.compile(r"机票.{0,24}(?:退改签|航班取消).{0,24}(?:理赔|转账|验证码)")),
+    ("远程控制", re.compile(r"(?:屏幕共享|远程控制|小众.{0,8}(?:软件|APP)|下载.{0,8}APP|点击.{0,8}链接).{0,24}(?:验证码|银行卡|转账|贷款)")),
+    ("现金黄金", re.compile(r"(?:现金|黄金|金条).{0,24}(?:寄|指定地点|指定人员|上门取)")),
+    ("站外引流", re.compile(r"(?:加|进|扫).{0,6}(?:QQ|微信|VX|vx|群)|私聊|扫码入群|脱离平台")),
+)
+SCAM_STRONG = re.compile(r"刷单返利|安全账户|公检法|通缉令|洗钱|屏幕共享|远程控制|无抵押|免征信|解冻费|刷流水|内幕消息|稳赚不赔|投资导师|带单")
+AD = re.compile(r"(?:出售|回收|收购|代练|代充|折扣|优惠|元宝|金币|装备|账号|交易群|工作室|接单|推广|广告|出[售号装]|收[购号装]).{0,24}(?:价格|便宜|优惠|私聊|加群|联系|元宝|金币|装备|账号|充值)|(?:出|收|卖|买)(?:号|装备|金币|元宝)")
+STAFF_NOTICE = re.compile(r"更新|维护|公告|活动|礼包|版本|修复|补偿|上新|广告|推广|充值优惠|维护完成")
+
+
+def security_signal(text, staff=False):
+    """区分玩家广告/诈骗与客服自己的广告、更新通知。"""
+    body = LEADING_MENTION.sub("", text).strip()
+    if not body:
+        return ""
+    if staff:
+        # 同事发的更新、活动、礼包和推广只作为上下文，不触发玩家广告/诈骗提醒。
+        return "staff-notice" if (STAFF_NOTICE.search(body) or AD.search(body)) else ""
+    hits = [name for name, pattern in SCAM_GROUPS if pattern.search(body)]
+    if len(hits) >= 2 or SCAM_STRONG.search(body):
+        return "scam"
+    if AD.search(body):
+        return "ad"
+    return ""
 SUSPECT_OCR = re.compile(r"(?:能|可)(?:加|领|用|开|转)少|\ufffd")
 NAME_REQUEST = re.compile(r"(?:哪个|什么)(?:技能|道具|增益|效果|buff)|(?:技能|道具|增益|效果|buff).{0,10}(?:名字|名称|叫什么|叫啥|全名)|(?:名字|名称|全名).{0,10}(?:技能|道具|增益|效果|buff)", re.I)
 SHORT_NAME = re.compile(r"^[《【“\"]?[\w\u3400-\u9fff·\- ]{2,24}[》】”\"]?[。.!！]?$", re.I)
@@ -44,6 +89,9 @@ def feedback_signal(text):
     # @ 只提供上下文。过滤寒暄、转发、已解决回执及明显的群友推测，再识别具体问法和症状。
     body = LEADING_MENTION.sub("", text).strip(" ，,。！!…")
     if not body or QUOTED.match(body) or SOCIAL.fullmatch(body):
+        return ""
+    # 客服同事的“已提交/会修复/关注更新”是处理通知，不是玩家反馈；带明确问句时仍按提问处理。
+    if SERVICE_NOTE.match(body) and not REQUEST.search(body) and not re.search(r"[?？]", text):
         return ""
     if REQUEST.search(body) or QUESTION.search(body) and len(body.rstrip("?？")) >= 4:
         return "question"
@@ -210,18 +258,28 @@ class DraftUpdate:
 class Timeline:
     def __init__(self):
         self.previous = None
+        self.source = None
+        self.last_visible_latest = True
         self.messages = deque(maxlen=100)
         self.seen = OrderedDict()
         self.new_text_count = 0
+        self.unverified_followups = 0
         self.posted = []
+        self.security_alerts = []
         self.open_cases = OrderedDict()
         self.shared_questions = OrderedDict()
 
-    def ingest(self, rows, latest=True):
+    def ingest(self, rows, latest=True, source="ocr"):
         self.new_text_count = 0
+        self.unverified_followups = 0
         self.posted = []
+        self.security_alerts = []
         if not rows:
             return []
+        # OCR 和无障碍控件的消息编号不同。切换读取方式先建立基线，旧内容不重复弹窗。
+        if latest and self.source != source:
+            self.source = source
+            self.previous = None
         keys = [row.key for row in rows]
         previous = self.previous
         if latest:
@@ -247,8 +305,18 @@ class Timeline:
             if key not in unseen:
                 continue
             row = unseen[key]
-            if row.outgoing:
+            # 本机账号和群内其他客服账号的发言只作为上下文，不生成新的玩家问题卡。
+            if row.outgoing or STAFF_NAME.search(row.display or ""):
                 self.posted.append(row)
+                continue
+            signal = security_signal(row.text, staff=False)
+            if signal in ("scam", "ad"):
+                # 广告和诈骗不进入客服答复队列，只提醒客服人工核实。
+                self.security_alerts.append({
+                    "kind": signal, "group": self.source, "sender": row.sender,
+                    "display": row.display or "昵称待核对", "text": row.text[:500],
+                    "evidence": row.evidence,
+                })
                 continue
             self.new_text_count += 1
             before = list(self.messages)
@@ -273,6 +341,10 @@ class Timeline:
             current.add(row, now)
             chain = (current.original, *current.supplements)
             preceding = [item for item in related[-12:] if item.sender != row.sender][-6:]
+        elif followup:
+            # 找不到可核对的原提问人时保留消息上下文，避免把补充又弹成新问题。
+            self.unverified_followups += 1
+            return None
         elif shared and row.sender != shared.original.sender and now - shared.touched <= 180:
             # 文字完全一致的同一提问可以合并显示提问人；绝不把他人的内容当成原玩家补充。
             if row.sender in shared.joined:
@@ -304,7 +376,8 @@ class Timeline:
 
 class WindowProbe:
     def __init__(self, peer):
-        from portable_capture import ChatScreen, geometry
+        from background_chat import BackgroundChat
+        from portable_capture import ChatScreen, geometry, recognize_nickname
 
         self.recognize, _ = make_transport(peer, "悬浮球只读探针")
         if peer is not None and (Path(peer) / "wx_windows.py").is_file():
@@ -313,8 +386,10 @@ class WindowProbe:
         else:
             from portable_capture import recognize_lines
         self.screen = ChatScreen("悬浮球只读探针")
+        self.background_chat = BackgroundChat()
         self.geometry = geometry
         self.recognize_lines = recognize_lines
+        self.recognize_nickname = recognize_nickname
         self.user = self.screen.u
         self.user.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
         self.user.GetAncestor.restype = wintypes.HWND
@@ -422,16 +497,25 @@ class WindowProbe:
 
     def find_group(self, name, skip=None):
         # 先重新绑定唯一的独立群窗口，其次在已打开的微信主窗用群名与成员数确认。
-        for titles in ((name,), MAIN_TITLES):
-            candidates = [(hwnd, pid) for hwnd, pid in self.screen._candidates(titles)
-                          if (hwnd, pid) != skip and self.screen.eligible(hwnd)]
+        key = title_key(name)
+        exact_group = self.screen._candidates((), title_match=lambda caption: title_key(caption) == key)
+        for candidates in (exact_group, self.screen._candidates(MAIN_TITLES)):
             matches = []
-            for hwnd, _ in candidates:
+            for hwnd, pid in candidates:
+                if (hwnd, pid) == skip:
+                    continue
                 try:
-                    group = self.inspect_window(hwnd)
+                    caption = self.caption(hwnd)
+                    if caption not in MAIN_TITLES and title_key(caption) == key and self.user.IsIconic(hwnd):
+                        group = Group(hwnd, pid, caption, caption)
+                        self.read_minimized(group)
+                    elif self.screen.eligible(hwnd):
+                        group = self.inspect_window(hwnd)
+                    else:
+                        continue
                 except (RuntimeError, OSError, ValueError):
                     continue
-                if group and title_key(group.name) == title_key(name):
+                if group and title_key(group.name) == key:
                     matches.append(group)
             if matches:
                 return matches[0] if len(matches) == 1 else None
@@ -439,14 +523,36 @@ class WindowProbe:
 
     def read_bound(self, group):
         try:
-            messages, latest = self.read(group)
+            messages, latest, source = self.read_current(group)
         except GroupWindowChanged:
             replacement = self.find_group(group.name, skip=(group.hwnd, group.pid))
             if replacement is None:
                 raise
             group = replacement
-            messages, latest = self.read(group)
-        return group, messages, latest
+            messages, latest, source = self.read_current(group)
+        return group, messages, latest, source
+
+    def read_current(self, group):
+        if group.caption not in MAIN_TITLES and self.user.IsIconic(group.hwnd):
+            return self.read_minimized(group), True, "uia"
+        messages, latest = self.read(group)
+        return messages, latest, "ocr"
+
+    def read_minimized(self, group):
+        self.screen.drop_capture(group.hwnd)
+        if self.screen._identity(group.hwnd, (group.caption,)) != group.pid:
+            raise GroupWindowChanged("原群窗口已变化 · 等待微信重新打开原群")
+        rows = self.background_chat.read(group.hwnd, group.pid)
+        if self.screen._identity(group.hwnd, (group.caption,)) != group.pid or not self.user.IsIconic(group.hwnd):
+            raise GroupWindowChanged("群窗口状态已变化 · 等待确认原群")
+        messages = []
+        for row in rows:
+            text = clean(row["text"])
+            if text:
+                fingerprint = hashlib.sha256(f'{row["id"]}\0{text}'.encode("utf8")).hexdigest()
+                # 微信最小化控件未提供作者。匿名消息可以分析，不能冒充同一玩家的补充。
+                messages.append(Message(text, "", fingerprint))
+        return messages
 
     def read_header(self, header):
         # 在线人数变化会刷新标题。优先复用正文的中文模型，避免群仍在原窗口时因人数误读而中断采集。
@@ -481,6 +587,9 @@ class WindowProbe:
             if not text:
                 continue
             nick = self.read_name(sender, name_crop) if name_crop else ""
+            # 微信名称可重名，头像也可能共用。续答使用头像与高置信昵称的组合。
+            identity = sender if sender == "desktop-account" else (
+                hashlib.sha256(f"{sender}\0{nick}".encode("utf8")).hexdigest() if sender and nick else "")
             # 截图留在内存直到发起新草稿，同屏未变化时整帧结果复用。
             evidence_key = key, nick
             screenshot = self.evidence.get(evidence_key)
@@ -489,7 +598,7 @@ class WindowProbe:
                 receipt.save(buffer, format="PNG")
                 screenshot = self.evidence[evidence_key] = buffer.getvalue()
             self.evidence.move_to_end(evidence_key)
-            messages.append(Message(text, sender, key, alternate, uncertain, nick, screenshot))
+            messages.append(Message(text, identity, key, alternate, uncertain, nick, screenshot))
         while len(self.texts) > 600:
             self.texts.popitem(last=False)
         while len(self.evidence) > 180:
@@ -508,14 +617,14 @@ class WindowProbe:
             self.names.move_to_end(key)
             return self.names[key]
         text = ""
-        if self.recognize_local:
-            try:
-                value, score = self.recognize_local(ocr_image(crop))
-                value = clean(value)
-                if score >= .88 and 1 <= len(value) <= 30 and re.search(r"[\w\u3400-\u9fff]", value):
-                    text = value
-            except (RuntimeError, OSError, ImportError):
-                self.recognize_local = None
+        try:
+            reader = self.recognize_local or self.recognize_nickname
+            value, score = reader(ocr_image(crop))
+            value = clean(value)
+            if score >= .88 and 1 <= len(value) <= 30 and re.search(r"[\w\u3400-\u9fff]", value):
+                text = value
+        except (RuntimeError, OSError, ImportError, ValueError):
+            pass
         self.names[key] = text
         if len(self.names) > 600:
             self.names.popitem(last=False)

@@ -4,7 +4,7 @@
 
 ## 下载与更新
 
-首次安装请使用 [Windows x64 安装包 1.0.4（推荐）](https://github.com/leovyy/vom-support/releases/download/v1.0.4/VoMSupport-Setup-Windows-x64-r5.exe)。可以选择安装目录，安装后自动创建桌面和开始菜单快捷方式。悬浮球不在当前屏幕时，再打开桌面快捷方式即可找回。
+首次安装请到 [Releases](https://github.com/leovyy/vom-support/releases) 下载最新的 Windows x64 安装包；没有对应安装包时，下载 `VoMSupport-Windows-x64.zip` 解压运行。安装目录可选择，安装后自动创建桌面和开始菜单快捷方式。悬浮球不在当前屏幕时，再打开桌面快捷方式即可找回。
 
 便携使用可下载 `VoMSupport-Windows-x64.zip`，完整解压到可写目录后运行 `魔之谷客服.exe`。
 

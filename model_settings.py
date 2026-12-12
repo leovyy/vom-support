@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 @dataclass(frozen=True)
 class ModelSettings:
     mode: str = "api"
-    url: str = "https://api.deepseek.com"
+    url: str = "https://ark.cn-beijing.volces.com/api/v3"
     model: str = ""
     key: str = field(default="", repr=False)
     codex_model: str = ""
@@ -62,7 +62,7 @@ def read_settings():
         return ModelSettings(value["mode"], value.get("url", ""), value.get("model", ""),
                              protect(value.get("key", ""), decrypt=True), value.get("codexModel", ""))
     return ModelSettings(os.environ.get("VOM_SUPPORT_HARNESS", "api"),
-                         os.environ.get("VOM_AGENT_API_URL", "https://api.deepseek.com"),
+                         os.environ.get("VOM_AGENT_API_URL", "https://ark.cn-beijing.volces.com/api/v3"),
                          os.environ.get("VOM_AGENT_MODEL", os.environ.get("DEEPSEEK_MODEL", "")),
                          os.environ.get("VOM_AGENT_API_KEY", os.environ.get("DEEPSEEK_API_KEY", "")),
                          os.environ.get("VOM_CODEX_MODEL", ""))

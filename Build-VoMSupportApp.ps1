@@ -18,9 +18,14 @@ if (!$workspacePath.StartsWith($runtime + [IO.Path]::DirectorySeparatorChar, [St
     throw 'Windows 应用请构建到项目 .build/vom-support/floating 目录内。'
 }
 $dotnet = if ($inWorkspace) { Join-Path $project 'Environment/Development/Tools/dotnet/dotnet.exe' } else { (Get-Command dotnet.exe).Source }
+# 本机仓库可能不在游戏工作区内，仍优先使用项目固定的 .NET 10 SDK，避免误用只有运行时的全局 dotnet。
+$projectDotnet = 'D:\QiJiMU\Environment\Development\Tools\dotnet\dotnet.exe'
+if (Test-Path -LiteralPath $projectDotnet) { $dotnet = $projectDotnet }
 $node = (Get-Command node.exe).Source
 $npm = (Get-Command npm.cmd).Source
 $rg = (Get-Command rg.exe).Source
+# npm 脚本会再调用 node；把当前工具链目录放进子进程 PATH，避免只在 PowerShell 里可见。
+$env:PATH = (Split-Path -Parent $node) + [IO.Path]::PathSeparator + $env:PATH
 $agent = Join-Path $runtime 'harness/pi'
 $requirements = Join-Path $PSScriptRoot 'requirements-release.txt'
 
@@ -40,7 +45,9 @@ if (!(Test-Path -LiteralPath (Join-Path $agent 'node_modules/@earendil-works/pi-
     & $npm ci --prefix $agent --cache (Join-Path $runtime 'harness/npm-cache') --no-audit --no-fund --ignore-scripts
     Check-Exit 'Pi 依赖安装'
 }
-& $npm --prefix $agent run build
+Push-Location $agent
+try { & $node build.mjs }
+finally { Pop-Location }
 Check-Exit '内嵌 Agent 构建'
 if (!$PythonPackages) {
     $PythonPackages = Join-Path $build ('python-deps-' + [Guid]::NewGuid().ToString('N'))
@@ -61,8 +68,13 @@ foreach ($name in 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcrunti
 $uiSource = @('desktop_activation.py','desktop_alpha.py','floating_capture.py','floating_motion.py','floating_support.py',
     'knowledge_release.py','model_connection.py','model_settings.py','model_settings_panel.py','ocr_probe.py',
     'player_knowledge.py','portable_capture.py','support_archive.py','support_dock.py',
-    'support_harness.py','support_panel.py','support_visual.py','support_workbook.py')
+    'support_harness.py','support_panel.py','support_visual.py','support_workbook.py',
+    'chat_panel.py','agent_learning.py','agent_library.py','faq_cache.py','tray_icon.py')
 foreach ($source in $uiSource) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $source) -Destination $ui }
+$library = Join-Path $PSScriptRoot 'agent-library'
+if (Test-Path -LiteralPath $library) {
+    Copy-Item -LiteralPath $library -Destination (Join-Path $workspacePath 'agent-library') -Recurse -Force
+}
 foreach ($variant in 'jade', 'amber') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "visuals/orb-$variant.png") -Destination (Join-Path $ui 'visuals')
 }

@@ -8,7 +8,11 @@ from floating_motion import animate, animations_enabled, ease_out
 from support_visual import cue_badge, wash_placement, window_wash
 
 
-CAPTIONS = {"check": "识别群聊…", "start": "松手开始读取", "stop": "松手停止读取"}
+CAPTIONS = {
+    "check": "识别群聊…", "start": "松手开始读取", "stop": "松手停止读取",
+    "timeout": "6 分钟未回复", "scam": "疑似诈骗，请核实", "ad": "疑似广告，请核实",
+    "bug": "已记录待修复", "version": "版本已更新，待复核",
+}
 
 
 class DragHalo:
@@ -90,6 +94,25 @@ class DragHalo:
         self.caption = "已开始读取" if mode == "start" else "已停止读取"
         self._render(255)
         self.root.after(380, lambda: self.clear() if revision == self.revision else None)
+
+    def alert(self, rect, mode, caption=None, seconds=6):
+        """不同提醒使用不同边缘色；脉冲两下后自动收回，不阻塞客服操作。"""
+        if mode not in CAPTIONS:
+            mode = "check"
+        if self.rect != rect or self.mode != mode:
+            self.draw(rect, mode)
+        if not self.rect:
+            return
+        self.revision += 1
+        revision = self.revision
+        self.mode = mode
+        self.caption = caption or CAPTIONS[mode]
+        # 先亮起，再用两次呼吸脉冲把注意力拉到窗口边缘。
+        for step, opacity in enumerate((255, 120, 238, 132, 210)):
+            self.root.after(step * 220, lambda value=opacity: self._render(value)
+                            if revision == self.revision else None)
+        self.root.after(max(1500, seconds * 1000),
+                        lambda: self.clear() if revision == self.revision else None)
 
     def close(self):
         self.revision += 1
