@@ -21,11 +21,11 @@ from PIL import Image, ImageTk
 
 from floating_capture import MAIN_TITLES, Timeline, WindowProbe, title_key
 from chat_panel import open_chat
-from faq_cache import FAQCache
+from faq_cache import FAQCache, ObservedReplyCache
 from desktop_activation import watch_activation
 from desktop_alpha import FloatingAlpha
 from floating_motion import animate, animations_enabled, ease_out, keyed_sprite
-from agent_learning import record_turn, pending_path
+from agent_learning import record_turn, pending_path, record_reply_observation, record_unanswered
 from agent_library import ensure as ensure_library, open_folder, review_tools, status as library_status
 from model_settings import apply_settings, read_settings, runtime_path
 from model_settings_panel import ModelSettingsPanel
@@ -45,7 +45,7 @@ MASK = "#ff00ff"
 VISUALS = Path(__file__).resolve().with_name("visuals")
 MOTION = {"capture": 216, "release": 190, "popup": 183, "update": 230}
 
-def request_draft(endpoint, token, name, update, previous="", knowledge=None, faq=None):
+def request_draft(endpoint, token, name, update, previous="", knowledge=None, faq=None, observed=None):
     payload = {"group": name, "lines": update.lines, "agentResearch": True}
     first = update.root_index == len(update.lines) - 1
     text = update.case.original.text
@@ -54,12 +54,18 @@ def request_draft(endpoint, token, name, update, previous="", knowledge=None, fa
         return {**hit, "people": update.case.people(), "context": {"question": text, **hit}}
     if faq and usable and (hit := faq.hit(text)):
         return {**hit, "people": update.case.people(), "context": {"question": text, **hit}}
+    # 同一问题至少两次出现且客服答复稳定时，才走“实际回复样本”的快速路径。
+    if observed and usable and (hit := observed.hit(text)):
+        return {**hit, "people": update.case.people(), "context": {"question": text, **hit}}
     if not first:
         payload.update(rootIndex=update.root_index, previousDraft=previous)
     question = post(endpoint, token, "/desktop/draft", payload)
     marker = knowledge.marker() if knowledge else ""
     if knowledge and usable:
         question["knowledgeLookupTerms"] = knowledge.hints(text)
+    if observed and usable:
+        # 单次观察只给风格参考，不直接当结论；仍交给模型按事实边界判断。
+        question["replyStyleExamples"] = observed.examples(text)
     result = run_harness(question, endpoint, token, runtime_path())
     try:
         pending = record_turn(runtime_path(), str(question.get("question") or ""), result, question)
@@ -114,12 +120,13 @@ class DraftCard:
 
 
 class FloatingBall:
-    def __init__(self, root, probe, draft, receipt=None, ask=None, project=None, knowledge=None, audit=None):
+    def __init__(self, root, probe, draft, receipt=None, ask=None, project=None, knowledge=None, audit=None, observed=None):
         self.root, self.probe, self.draft = root, probe, draft
         self.receipt = receipt
         self.ask = ask
         self.project = project
         self.knowledge, self.audit_knowledge = knowledge, audit
+        self.observed = observed
         self.knowledge_notice = ""
         self.knowledge_unread = False
         self.knowledge_toast = None
@@ -609,7 +616,7 @@ class FloatingBall:
             was_ready = timeline.previous is not None and timeline.source == source
             jobs = timeline.ingest(messages, latest, source)
             for sent in timeline.posted:
-                self.observe_reply(key, sent)
+                self.observe_reply(key, sent, timeline)
             for alert in timeline.security_alerts:
                 self.raise_security_alert(key, group.name, alert)
             if not was_ready and timeline.previous is not None:
@@ -1081,6 +1088,11 @@ class FloatingBall:
                 continue
             card.reminded = True
             question = str(card.result.get("question") or card.result.get("reply") or "玩家问题")
+            try:
+                record_unanswered(runtime_path(), card.name, question, card.case,
+                                  int(now - card.created_at))
+            except (OSError, ValueError, TypeError):
+                pass
             self.set_status(f"{card.name}：6 分钟未回复，请人工接手")
             rect = self.group_rect(card.group_key)
             if rect:
@@ -1090,7 +1102,7 @@ class FloatingBall:
                                  f"{question[:80]}\n草稿可能已生成但未发出，请人工接手。")
         self.root.after(30000, self.check_unanswered)
 
-    def observe_reply(self, group_key, message):
+    def observe_reply(self, group_key, message, timeline=None):
         # 剪贴板动作本身不能当作已发。只在同一群看见新的本人气泡且正文一致，才单独登记。
         clean_reply = lambda value: re.sub(r"[\W_]+", "", value)
         observed = clean_reply(message.text)
@@ -1101,15 +1113,40 @@ class FloatingBall:
             if card.group_key == group_key and not card.answered_at:
                 card.answered_at = time.monotonic()
                 break
+        # 实时学习“客服回复了哪条玩家消息、怎么回复”。这是低权重样本，不直接当事实结论。
+        target = timeline.answer_target(message) if timeline else None
+        draft = ""
+        matched_copy = None
         for item in reversed(self.copied):
             copied_at, card, snapshot = item
             if time.monotonic() - copied_at > 600:
                 break
             if card.group_key == group_key and clean_reply(snapshot.get("reply", "")) == observed:
-                self.copied.remove(item)
-                self.archive_answer(card.case + "-sent-" + uuid4().hex[:8], 1, card.name,
-                                    {**snapshot, "reply": message.text}, (message.evidence,), "已观察群回复")
-                return
+                matched_copy = item
+                draft = str(snapshot.get("reply", ""))
+                break
+        if not draft:
+            for card in reversed(list(self.cards.values())):
+                if card.group_key == group_key and card.result.get("modelCompleted"):
+                    draft = str(card.result.get("reply", ""))
+                    break
+        if target:
+            try:
+                record_reply_observation(runtime_path(), group_key, target["question"], message.text,
+                                         sender=message.display or message.sender,
+                                         case_id=target.get("case", ""), draft=draft,
+                                         confidence=target.get("confidence", 0.0))
+                if self.observed:
+                    self.observed.reload()
+                self.library_pool.submit(ensure_library, runtime_path())
+            except (OSError, ValueError, TypeError):
+                pass
+        if matched_copy:
+            _, card, snapshot = matched_copy
+            self.copied.remove(matched_copy)
+            self.archive_answer(card.case + "-sent-" + uuid4().hex[:8], 1, card.name,
+                                {**snapshot, "reply": message.text}, (message.evidence,), "已观察群回复")
+            return
 
     def dismiss(self):
         self.alerts = deque((card for card in self.alerts if card is not self.displayed_card), maxlen=30)
@@ -1127,6 +1164,9 @@ class FloatingBall:
         menu.add_separator()
         menu.add_command(label="打开工具库", command=lambda: open_folder("tools"))
         menu.add_command(label="打开知识库", command=lambda: open_folder("knowledge"))
+        reply_profile = runtime_path() / "knowledge" / "客服回复样本.md"
+        if reply_profile.is_file():
+            menu.add_command(label="打开客服回复样本", command=lambda: os.startfile(reply_profile))
         menu.add_command(label="打开 Agent 更新候选", command=lambda: open_folder("updates"))
         menu.add_separator()
         menu.add_command(label="设置", command=self.model_settings)
@@ -1366,11 +1406,12 @@ def main():
     endpoint = f"http://127.0.0.1:{args.port}"
     knowledge = PlayerKnowledge(runtime_path())
     faq = FAQCache(runtime_path())
-    ball = FloatingBall(root, probe, lambda name, update, previous: request_draft(endpoint, token, name, update, previous, knowledge, faq),
+    observed = ObservedReplyCache(runtime_path())
+    ball = FloatingBall(root, probe, lambda name, update, previous: request_draft(endpoint, token, name, update, previous, knowledge, faq, observed),
                         lambda job: post(endpoint, token, "/desktop/reproduce/status", {"jobId": job}, timeout=3),
                         lambda context, history, question: ask_draft(endpoint, token, context, history, question),
                         lambda path: post(endpoint, token, "/desktop/project", {"root": path}, timeout=6),
-                        knowledge, lambda point: review_knowledge(endpoint, token, point))
+                        knowledge, lambda point: review_knowledge(endpoint, token, point), observed)
     ball.endpoint, ball.token = endpoint, token
     ball.tray = TrayIcon(root, VISUALS / "orb-jade.png", runtime_path(),
                          ball.show_ball, ball.hide_ball, ball.toggle_ball,

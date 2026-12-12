@@ -69,7 +69,8 @@ $uiSource = @('desktop_activation.py','desktop_alpha.py','floating_capture.py','
     'knowledge_release.py','model_connection.py','model_settings.py','model_settings_panel.py','ocr_probe.py',
     'player_knowledge.py','portable_capture.py','support_archive.py','support_dock.py',
     'support_harness.py','support_panel.py','support_visual.py','support_workbook.py',
-    'chat_panel.py','agent_learning.py','agent_library.py','faq_cache.py','tray_icon.py')
+    'chat_panel.py','agent_learning.py','agent_library.py','agent_router.py','faq_cache.py','tray_icon.py',
+    'release_catalog.py','source_revision.py')
 foreach ($source in $uiSource) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $source) -Destination $ui }
 $library = Join-Path $PSScriptRoot 'agent-library'
 if (Test-Path -LiteralPath $library) {

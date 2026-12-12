@@ -17,6 +17,8 @@
 - 在悬浮球右键菜单点「设置 → 项目根目录 → 选择文件夹」，选中包含 `PoooMu_C` 和 `PoooMu_Server` 的游戏源码根目录。路径保存在 `%LOCALAPPDATA%\VoMSupport\project-settings.json`，选择成功后下一条问题立即使用该目录。应用可解压到任意可写目录；新的台账、截图和运行目录由助手在同一个 Windows 本机数据目录自动创建。
 - 助手读取项目玩家包和已签名的 Windows、安卓正式渠道。发现版本变化后提示客服，并隔离待复查知识；只有能核对当前版本的证据才恢复缓存命中。项目的人工验收知识可保存在 `.build/vom-support/knowledge/verified-player-faq.json`，本机知识和玩家记录独立存储。
 - 需要按玩家版本实测时，使用选定项目现有的玩家包配置和 `tools/Start-AgentBridge.ps1` 接口。独立运行应用所需的文件由发布包提供。
+- 线上版本不再用工作区 HEAD 代替：助手读取 `Latest/Online/Windows` 和 `Latest/Online/Server` 的 `.mu-latest.json`，结合发布提交说明确定客户端与服务端各自的 SVN revision，并将检索固定到 `D:\VoMSupport-Data\source-revisions\r<客户端>-s<服务端>` 的只读副本。Windows 玩家包和 Server 包可能不是同一批次，必须分别引用。
+- 目前可自动回退并执行的专项是 `PlayerBuffDuration`；它会在线上源码副本上运行 `Tests/BuffDurationClientRegression`。这只是源码版本专项，不等于线上进程实测；没有签名玩家包回执时，`canClaimOnline` 仍为 false。
 - 企业微信侧栏需要企业自建应用、可信 HTTPS 域名及单独的 `support.example.json` 配置。模型设置不会代替管理员开通企业微信权限。
 
 ## 源码构建

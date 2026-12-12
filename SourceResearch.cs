@@ -10,9 +10,10 @@ internal sealed record ResearchStep(string Scope, string[] Terms, string[] Prefe
 internal sealed record ResearchTool(string Title, ResearchStep[] Steps);
 internal sealed record ResearchEvidence(string File, int Line, string Text, string Version);
 
-internal sealed class SourceResearch(string workspace, string ripgrep, string dataDirectory)
+internal sealed class SourceResearch(string workspace, string ripgrep, string dataDirectory, string label = "本地工作区")
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    public string Label { get; } = label;
     private static readonly Dictionary<string, string[]> Scopes = new(StringComparer.Ordinal)
     {
         ["server"] = ["PoooMu_Server/src/GameLogic", "PoooMu_Server/src/GameServer"],

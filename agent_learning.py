@@ -8,7 +8,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from datetime import datetime
+from difflib import SequenceMatcher
 from pathlib import Path
 
 
@@ -198,3 +200,182 @@ def pending_count(runtime: Path) -> int:
         if row.get("id"):
             ids.add(row["id"])
     return len(ids)
+
+
+# ---------------------------------------------------------------------------
+# 实时客服回复样本：客服实际回复哪条玩家消息、怎么回复，作为低权重的风格样本。
+# 这些样本不是源码证据，不能直接冒充“已核实答案”；只有重复稳定后才进入快速路径。
+# ---------------------------------------------------------------------------
+
+REPLY_PRIVATE = re.compile(
+    r"密码|验证码|订单号|身份证|银行卡|角色名|账号|手机号|1[3-9]\d{9}|\d{17}[0-9Xx]")
+REPLY_CATEGORY = re.compile(
+    r"下载|官网|平台|职业|区服|开服|充值|到账|职业|技能|装备|套装|掉落|概率|"
+    r"活动|礼包|更新|公告|下载|登录|报错|闪退|卡顿|掉线|无法|修复", re.I)
+
+
+def observed_path(runtime: Path) -> Path:
+    return root(Path(runtime)) / "observed-replies.jsonl"
+
+
+def unanswered_path(runtime: Path) -> Path:
+    return root(Path(runtime)) / "unanswered.jsonl"
+
+
+def reply_profile_path(runtime: Path) -> Path:
+    return Path(runtime) / "knowledge" / "客服回复样本.md"
+
+
+def _clean(value: str, limit: int) -> str:
+    value = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", str(value or ""))).strip()
+    return value[:limit]
+
+
+def _norm(value: str) -> str:
+    return "".join(unicodedata.normalize("NFKC", value or "").casefold().strip(" ?？！!。\t").split())
+
+
+def _reply_rows(runtime: Path, limit: int = 600) -> list[dict]:
+    path = observed_path(runtime)
+    if not path.is_file():
+        return []
+    rows = []
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines()[-limit:]:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("question") and row.get("reply"):
+                rows.append(row)
+    except OSError:
+        return []
+    return rows
+
+
+def _similarity(left: str, right: str) -> float:
+    if not left or not right:
+        return 0.0
+    return SequenceMatcher(None, _norm(left), _norm(right)).ratio()
+
+
+def record_reply_observation(runtime: Path, group: str, question: str, reply: str,
+                             sender: str = "", case_id: str = "", draft: str = "",
+                             category: str = "", confidence: float = 0.0) -> dict | None:
+    """记录“客服回复了哪条玩家消息、怎么回复”。
+
+    只写本机学习台账，不自动发群、不自动改源码。回复与已知草稿高度一致时标记为
+    matchedDraft；不同则保留差异，供后续人工复核和工具/提示词升级。
+    """
+    runtime = Path(runtime)
+    question, reply = _clean(question, 500), _clean(reply, 1200)
+    if len(question) < 4 or len(reply) < 4 or REPLY_PRIVATE.search(question + reply):
+        return None
+    normalized_question, normalized_reply = _norm(question), _norm(reply)
+    if len(normalized_question) < 4 or len(normalized_reply) < 4:
+        return None
+    path = observed_path(runtime)
+    identifier = _fingerprint(normalized_question, normalized_reply, str(group))
+    similarity = _similarity(reply, draft)
+    entry = {
+        "id": identifier,
+        "at": datetime.now().isoformat(timespec="seconds"),
+        "group": _clean(group, 120),
+        "question": question,
+        "reply": reply,
+        "sender": _clean(sender, 80),
+        "case": _clean(case_id, 40),
+        "draftSimilarity": round(similarity, 3),
+        "matchedDraft": bool(draft and similarity >= 0.82),
+        "category": _clean(category or (REPLY_CATEGORY.search(question).group(0)
+                                        if REPLY_CATEGORY.search(question) else "其他"), 40),
+        "confidence": round(max(0.0, min(1.0, float(confidence or 0.0))), 2),
+    }
+    _append(path, entry)
+    write_reply_profile(runtime)
+    return entry
+
+
+def record_unanswered(runtime: Path, group: str, question: str, case_id: str = "", age: int = 0):
+    """记录超时未回复的玩家消息，和“客服实际回复样本”分开，避免把未答当成答案。"""
+    question = _clean(question, 500)
+    if len(question) < 4 or REPLY_PRIVATE.search(question):
+        return
+    _append(unanswered_path(runtime), {
+        "at": datetime.now().isoformat(timespec="seconds"),
+        "group": _clean(group, 120),
+        "question": question,
+        "case": _clean(case_id, 40),
+        "ageSeconds": int(age or 0),
+    })
+    write_reply_profile(runtime)
+
+
+def observed_examples(runtime: Path, text: str, limit: int = 4) -> list[dict]:
+    """给模型少量相似的历史客服回复作为风格参考，不作为事实证据。"""
+    key = _norm(text)
+    if len(key) < 4:
+        return []
+    rows = _reply_rows(runtime, 400)
+    scored = []
+    for row in rows:
+        other = _norm(str(row.get("question") or ""))
+        if not other:
+            continue
+        score = 1.0 if other == key else _similarity(key, other)
+        if other in key or key in other:
+            score = max(score, 0.72)
+        if score >= 0.55:
+            scored.append((score, row))
+    scored.sort(key=lambda item: (item[0], item[1].get("at", "")), reverse=True)
+    result, seen = [], set()
+    for score, row in scored:
+        signature = (row.get("question"), row.get("reply"))
+        if signature in seen:
+            continue
+        seen.add(signature)
+        result.append({**row, "match": round(score, 2)})
+        if len(result) >= limit:
+            break
+    return result
+
+
+def write_reply_profile(runtime: Path) -> Path:
+    """把观察台账压成可读样本；仅作风格/问答候选，不替代源码核对。"""
+    runtime = Path(runtime)
+    rows = _reply_rows(runtime, 600)
+    grouped: dict[str, dict] = {}
+    for row in rows:
+        key = _norm(str(row.get("question") or ""))
+        if not key:
+            continue
+        item = grouped.setdefault(key, {"question": row["question"], "replies": [], "count": 0,
+                                        "category": row.get("category", "其他"), "last": ""})
+        item["count"] += 1
+        item["last"] = max(item["last"], str(row.get("at") or ""))
+        if not any(_similarity(row["reply"], old["reply"]) >= 0.88 for old in item["replies"]):
+            item["replies"].append({"reply": row["reply"], "at": row.get("at", ""),
+                                    "sender": row.get("sender", ""), "matchedDraft": row.get("matchedDraft", False)})
+    ordered = sorted(grouped.values(), key=lambda item: (item["count"], item["last"]), reverse=True)[:40]
+    path = reply_profile_path(runtime)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "# 客服回复样本",
+        "",
+        "> 从群聊中实时观察到的“玩家问题 → 客服实际回复”样本，只在本机沉淀。",
+        "> 这些是风格和候选答复，不是本轮源码/版本证据；不能直接当成“已复现”。",
+        f"> 更新时间：{datetime.now().strftime('%Y-%m-%d %H:%M')}；样本数：{len(rows)}",
+        "",
+    ]
+    if not ordered:
+        lines.append("暂无观察样本。")
+    for item in ordered:
+        lines += [f"## {item['question']}", "",
+                  f"- 分类：{item['category']}；出现：{item['count']} 次；最近：{item['last'] or '—'}"]
+        for reply in item["replies"][:3]:
+            lines.append(f"- 客服回复：{reply['reply']}")
+            if reply.get("matchedDraft"):
+                lines.append("  - 与已生成草稿高度一致")
+        lines.append("")
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path

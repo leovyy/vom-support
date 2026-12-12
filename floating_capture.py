@@ -18,11 +18,12 @@ from PIL import Image, ImageOps
 import numpy as np
 
 from ocr_probe import incoming_regions, make_transport, QUESTION, MENTION
+from agent_router import message_kind
 
 
 MEMBER_COUNT = re.compile(r"[（(]\s*([0-9OSILBZ|\s]{1,9})(?:人)?\s*[）)]", re.I)
 SYMPTOM = re.compile(r"报错|闪退|黑屏|卡死|卡住|卡在|掉线|掉帧|无法|进不去|登不上|打不开|点不了|不能用|没到账|没反应|不显示|没收到|不刷新|没刷新|吞了|消失|丢失|异常|失败|(?:倒计时|计时).{0,20}(?:不动|停在|不对)|(?:[a-z]+\d+)?bug", re.I)
-REQUEST = re.compile(r"请问|求助|帮忙(?:看|查)|麻烦(?:看|查)|多少|多久|几(?:级|点|次|个|分钟|秒)|哪(?:个|里|儿|边)|咋(?:办|弄|玩|进)|怎么不|有啥|什么(?:时候|条件|区别|用)|能(?:加|领|用|开|转)(?:多少|几)|啥(?:时候|意思|条件)")
+REQUEST = re.compile(r"请问|求助|求教|问一下|想问|帮忙(?:看|查)|麻烦(?:看|查)|多少|多久|几(?:级|点|次|个|分钟|秒)|哪(?:个|里|儿|边)|咋(?:办|弄|玩|进)|怎么(?:不|才能|才|弄|办|进|打|用)|为什么|为啥|如何|有啥|什么(?:时候|条件|区别|用)|能(?:加|领|用|开|转)(?:多少|几)|啥(?:时候|意思|条件)")
 SUGGESTION = re.compile(r"^(?:目前|现在|还)?(?:建议(?:加|补|改|把)|缺(?:一个|个|少了?))(?=.{3,})")
 HANDLED = re.compile(r"^(?:已解决|已到账|搞定了|找到了|没事了|知道了|好了[，,。!！\s]*谢谢)|^(?:不会|没有)(?:闪退|报错|掉线|卡住|黑屏)|^(?:应该|可能|估计|我觉得).{0,18}(?:掉线|卡住|异常|失败)")
 SOCIAL = re.compile(r"^(?:哈+|啊+|嗯+|好+[的吧啊]?|哦+|谢(?:谢|啦)|收到|在吗|有人吗|是吗|真的?吗|可以吗|行吗|对吗|懂了|是啊|笑死|[?？!！.。…\s]+|\[[^\]]{1,8}\])(?:[呀啊呢哈?？!！,，.。…\s]|[\U0001f300-\U0001faff])*$")
@@ -268,6 +269,7 @@ class Timeline:
         self.security_alerts = []
         self.open_cases = OrderedDict()
         self.shared_questions = OrderedDict()
+        self.analysis = deque(maxlen=600)
 
     def ingest(self, rows, latest=True, source="ocr"):
         self.new_text_count = 0
@@ -305,15 +307,26 @@ class Timeline:
             if key not in unseen:
                 continue
             row = unseen[key]
+            # 每条新消息先留下轻量分析记录，便于审计“为什么回复/为什么跳过”。
+            staff = bool(row.outgoing or STAFF_NAME.search(row.display or ""))
+            security = security_signal(row.text, staff=staff)
+            signal = feedback_signal(row.text) if not staff else ""
+            kind = message_kind(row.text, staff=staff, security=security)
+            action = ("context" if staff else "security" if security in ("scam", "ad")
+                      else "candidate" if signal else "skip")
+            self.analysis.append({
+                "text": row.text[:300], "sender": row.sender, "display": row.display,
+                "kind": kind, "signal": signal, "security": security, "action": action,
+                "at": time.time(),
+            })
             # 本机账号和群内其他客服账号的发言只作为上下文，不生成新的玩家问题卡。
-            if row.outgoing or STAFF_NAME.search(row.display or ""):
+            if staff:
                 self.posted.append(row)
                 continue
-            signal = security_signal(row.text, staff=False)
-            if signal in ("scam", "ad"):
+            if security in ("scam", "ad"):
                 # 广告和诈骗不进入客服答复队列，只提醒客服人工核实。
                 self.security_alerts.append({
-                    "kind": signal, "group": self.source, "sender": row.sender,
+                    "kind": security, "group": self.source, "sender": row.sender,
                     "display": row.display or "昵称待核对", "text": row.text[:500],
                     "evidence": row.evidence,
                 })
@@ -326,6 +339,28 @@ class Timeline:
             if update:
                 jobs.append(update)
         return jobs
+
+    def answer_target(self, staff_message):
+        """把客服发言配对到最近一条玩家反馈，供实时回复样本使用。
+
+        只做本机时间窗内的弱配对，不把它当成唯一事实；真正的答复仍由模型核对。
+        """
+        now = time.monotonic()
+        candidates = [case for case in self.open_cases.values()
+                      if case.original.sender and now - case.touched <= 900]
+        if candidates:
+            case = max(candidates, key=lambda item: item.touched)
+            question = case.original.text
+            if case.supplements:
+                question = "；".join([question, *(row.text for row in case.supplements)])
+            return {"question": question, "case": case.id, "sender": case.original.sender,
+                    "confidence": 0.8 if now - case.touched <= 300 else 0.55}
+        for row in reversed(self.messages):
+            if row.key == staff_message.key or row.outgoing:
+                continue
+            if feedback_signal(row.text) and not STAFF_NAME.search(row.display or ""):
+                return {"question": row.text, "case": "", "sender": row.sender, "confidence": 0.35}
+        return None
 
     def track_feedback(self, row, related):
         now = time.monotonic()

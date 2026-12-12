@@ -99,9 +99,10 @@ internal sealed class DesktopSupport(SupportOptions options, SupportStore store,
         };
     }
 
-    public async Task<SourceNote[]> Search(ResearchTool tool, CancellationToken stop, bool persist = true)
+    public async Task<SourceNote[]> Search(ResearchTool tool, CancellationToken stop, bool persist = true,
+        string? sourceRoot = null)
     {
-        var research = Research();
+        var research = Research(sourceRoot);
         if (research is null)
             return [];
         try
@@ -110,7 +111,7 @@ internal sealed class DesktopSupport(SupportOptions options, SupportStore store,
             timeout.CancelAfter(TimeSpan.FromSeconds(10));
             var found = await research.Execute(tool, timeout.Token, storeTool: persist);
             return found.Select(x => new SourceNote($"{x.File}:{x.Line}", x.Text,
-                $"本地工作区，SHA-256 {x.Version}")).ToArray();
+                $"{research.Label}，SHA-256 {x.Version}")).ToArray();
         }
         catch (Exception error) when (error is IOException or System.ComponentModel.Win32Exception ||
             error is OperationCanceledException && !stop.IsCancellationRequested)
@@ -120,9 +121,37 @@ internal sealed class DesktopSupport(SupportOptions options, SupportStore store,
         }
     }
 
-    private SourceResearch? Research() => project.ActiveRoot is { } root
-        ? new(root, options.Desktop.Ripgrep, options.DataDirectory.Length > 0
-            ? options.DataDirectory : Path.Combine(root, ".build/vom-support/runtime")) : null;
+    private SourceResearch? Research(string? sourceRoot = null)
+    {
+        var active = project.ActiveRoot;
+        var root = string.IsNullOrWhiteSpace(sourceRoot) ? active : SourceRevisionRoot(sourceRoot);
+        if (root is null)
+            return null;
+        var data = options.DataDirectory.Length > 0
+            ? options.DataDirectory : Path.Combine(root, ".build/vom-support/runtime");
+        var label = string.Equals(root, active, StringComparison.OrdinalIgnoreCase)
+            ? "本地工作区" : "线上源码回退副本 " + Path.GetFileName(root);
+        return new(root, options.Desktop.Ripgrep, data, label);
+    }
+
+    private string? SourceRevisionRoot(string candidate)
+    {
+        try
+        {
+            var root = Path.GetFullPath(candidate).TrimEnd(Path.DirectorySeparatorChar);
+            var data = options.DataDirectory.Length > 0
+                ? Path.GetFullPath(options.DataDirectory)
+                : project.ActiveRoot is { } active ? Path.Combine(active, ".build/vom-support/runtime") : "";
+            var allowed = Path.Combine(data, "source-revisions");
+            if (data.Length == 0 || !root.StartsWith(allowed + Path.DirectorySeparatorChar,
+                    StringComparison.OrdinalIgnoreCase) || !Path.GetFileName(root).StartsWith('r') ||
+                !Directory.Exists(Path.Combine(root, "PoooMu_C", "Client.Main")) ||
+                !Directory.Exists(Path.Combine(root, "PoooMu_Server", "src", "GameLogic")))
+                return null;
+            return root;
+        }
+        catch (ArgumentException) { return null; }
+    }
 
     private string LocalStyle(string? root)
     {
@@ -177,14 +206,24 @@ internal sealed class DesktopSupport(SupportOptions options, SupportStore store,
 
     private static string LocalOnlineArtifactVersion(string workspace)
     {
-        var path = Path.Combine(workspace, "Latest/Online/Server/.mu-latest.json");
-        try
+        static string Read(string path)
         {
-            using var marker = JsonDocument.Parse(File.ReadAllBytes(path));
-            return marker.RootElement.TryGetProperty("Version", out var version) &&
-                version.ValueKind == JsonValueKind.String ? version.GetString() ?? "" : "";
+            try
+            {
+                using var marker = JsonDocument.Parse(File.ReadAllBytes(path));
+                return marker.RootElement.TryGetProperty("Version", out var version) &&
+                    version.ValueKind == JsonValueKind.String ? version.GetString() ?? "" : "";
+            }
+            catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException)
+            { return ""; }
         }
-        catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException)
-        { return ""; }
+        var server = Read(Path.Combine(workspace, "Latest/Online/Server/.mu-latest.json"));
+        var windows = Read(Path.Combine(workspace, "Latest/Online/Windows/.mu-latest.json"));
+        // 玩家侧问题先看 Windows 槽，服务端规则同时保留 Server 槽；两个版本不是一个构建批次。
+        return string.Join(" · ", new[]
+        {
+            windows.Length > 0 ? "Online/Windows " + windows : "",
+            server.Length > 0 ? "Online/Server " + server : ""
+        }.Where(value => value.Length > 0));
     }
 }

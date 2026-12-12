@@ -151,7 +151,10 @@ app.MapPost("/desktop/research", async (HttpContext ctx, DesktopSupport desktop,
     if (!Local(ctx) || !desktop.Authorize(ctx.Request.Headers["X-Desktop-Key"].ToString()))
         return Results.NotFound();
     var plan = SourceResearch.ParsePlan(input);
-    return plan is null ? Results.BadRequest() : Results.Ok(await desktop.Search(plan, ctx.RequestAborted, persist: false));
+    var sourceRoot = input.ValueKind == System.Text.Json.JsonValueKind.Object &&
+        input.TryGetProperty("sourceRoot", out var root) && root.ValueKind == System.Text.Json.JsonValueKind.String
+        ? root.GetString() : null;
+    return plan is null ? Results.BadRequest() : Results.Ok(await desktop.Search(plan, ctx.RequestAborted, persist: false, sourceRoot));
 });
 app.MapPost("/desktop/research-tools", async (HttpContext ctx, DesktopSupport desktop, ResearchRecipeRequest input) =>
 {
